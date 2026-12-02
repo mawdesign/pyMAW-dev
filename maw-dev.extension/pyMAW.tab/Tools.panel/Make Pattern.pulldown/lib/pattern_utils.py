@@ -132,8 +132,12 @@ def get_display_unit(dim_int_units, is_metric):
 # --- REVIT ELEMENT CREATION ---
 
 
-def create_filled_region_type(doc, filled_region_name, fill_pattern_element):
+def create_filled_region_type(
+    doc, filled_region_name, fill_pattern_element, pattern_color=None
+):
     """Creates a new FilledRegionType that uses the given fill pattern.
+
+    pattern_color is the line colour as a DB.Color (default black).
 
     Returns (True/False, status_message).
     """
@@ -178,7 +182,7 @@ def create_filled_region_type(doc, filled_region_name, fill_pattern_element):
 
             # Set the foreground pattern
             new_type.ForegroundPatternId = fill_pattern_element.Id
-            new_type.ForegroundPatternColor = DB.Color(0, 0, 0)  # Black lines
+            new_type.ForegroundPatternColor = pattern_color or DB.Color(0, 0, 0)
 
             # Ensure background is transparent
             new_type.BackgroundPatternId = DB.ElementId(-1)  # None

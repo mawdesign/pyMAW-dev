@@ -90,8 +90,12 @@ def create_or_update_material(
     bump_map_path,
     texture_real_world_width_int,
     texture_real_world_height_int,
+    pattern_color=None,
 ):
-    """Creates a new material or updates an existing one with graphics and appearance properties."""
+    """Creates a new material or updates an existing one with graphics and appearance properties.
+
+    pattern_color: DB.Color of the surface pattern lines (default black, as for roofing).
+    """
     if not bump_map_path or not System.IO.File.Exists(bump_map_path):
         return None, "Bump map file not found at path: {}".format(bump_map_path)
 
@@ -117,8 +121,8 @@ def create_or_update_material(
             material.Color = material_color
             # material.UseRenderAppearanceForShading = True
             material.SurfaceForegroundPatternId = surface_pattern_element.Id
-            # Set pattern color to black (common for roofing)
-            material.SurfaceForegroundPatternColor = DB.Color(0, 0, 0)
+            # Pattern lines are black unless a colour is given (e.g. mortar joints)
+            material.SurfaceForegroundPatternColor = pattern_color or DB.Color(0, 0, 0)
             material.Transparency = 0
 
             # --- 3. Get or Create Appearance Asset ---

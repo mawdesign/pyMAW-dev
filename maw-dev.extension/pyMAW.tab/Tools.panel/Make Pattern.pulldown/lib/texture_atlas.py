@@ -220,6 +220,45 @@ DARK_GAIN = 2.5
 LIGHT_GAIN = 2.0
 
 
+def _colour(rgb):
+    from System.Drawing import Color
+
+    return Color.FromArgb(255, int(round(rgb[0] * 255)), int(round(rgb[1] * 255)), int(round(rgb[2] * 255)))
+
+
+def render_flat_colour(plan, brick_rgb, mortar_rgb):
+    """The pattern in flat colours, no texture or lighting: brick_rgb cells on mortar_rgb joints.
+
+    rgb values are 0-1. IronPython only. Returns a new opaque Bitmap the size of the plan.
+    """
+    import clr
+
+    clr.AddReference("System.Drawing")
+    from System import Array
+    from System.Drawing import Bitmap, Graphics, Pen, PointF, SolidBrush
+    from System.Drawing.Drawing2D import LineJoin, SmoothingMode
+    from System.Drawing.Imaging import PixelFormat
+
+    bmp = Bitmap(plan.width_px, plan.height_px, PixelFormat.Format32bppArgb)
+    g = Graphics.FromImage(bmp)
+    try:
+        g.SmoothingMode = SmoothingMode.AntiAlias
+        g.Clear(_colour(mortar_rgb))
+        brick = SolidBrush(_colour(brick_rgb))
+        for job in plan.jobs:
+            g.FillPolygon(brick, Array[PointF]([PointF(x, y) for x, y in job.points_px]))
+        brick.Dispose()
+        if plan.edge_joint_px > 0:  # touching cells: draw the joint centred on the edges
+            pen = Pen(_colour(mortar_rgb), plan.edge_joint_px)
+            pen.LineJoin = LineJoin.Miter
+            for job in plan.jobs:
+                g.DrawPolygon(pen, Array[PointF]([PointF(x, y) for x, y in job.points_px]))
+            pen.Dispose()
+    finally:
+        g.Dispose()
+    return bmp
+
+
 def render_colour_preview(plan, bump, brick_rgb, mortar_rgb, strength=0.2):
     """Show the bump map on coloured material: brick_rgb in the cells, mortar_rgb in the joints.
 
@@ -233,8 +272,8 @@ def render_colour_preview(plan, bump, brick_rgb, mortar_rgb, strength=0.2):
 
     clr.AddReference("System.Drawing")
     from System import Array, Single
-    from System.Drawing import Bitmap, Color, Graphics, GraphicsUnit, Pen, PointF, Rectangle, SolidBrush
-    from System.Drawing.Drawing2D import CompositingMode, InterpolationMode, LineJoin, PixelOffsetMode, SmoothingMode
+    from System.Drawing import Bitmap, Graphics, GraphicsUnit, Rectangle
+    from System.Drawing.Drawing2D import CompositingMode, InterpolationMode, PixelOffsetMode, SmoothingMode
     from System.Drawing.Imaging import ColorMatrix, ImageAttributes, PixelFormat
 
     w, h = bump.Width, bump.Height
@@ -258,9 +297,6 @@ def render_colour_preview(plan, bump, brick_rgb, mortar_rgb, strength=0.2):
         g.PixelOffsetMode = PixelOffsetMode.Half
         return bmp, g
 
-    def colour(rgb):
-        return Color.FromArgb(255, int(round(rgb[0] * 255)), int(round(rgb[1] * 255)), int(round(rgb[2] * 255)))
-
     # relief d = 0.5 + 0.5 * (height - height shifted one pixel down-right), wrapped
     d, g = canvas()
     g.CompositingMode = CompositingMode.SourceCopy
@@ -281,20 +317,10 @@ def render_colour_preview(plan, bump, brick_rgb, mortar_rgb, strength=0.2):
     g.Dispose()
     d.Dispose()
 
-    # flat colours: mortar everywhere, brick in the cells, joints re-drawn on touching cells
-    out, g = canvas()
-    g.SmoothingMode = SmoothingMode.AntiAlias
-    g.Clear(colour(mortar_rgb))
-    brick = SolidBrush(colour(brick_rgb))
-    for job in plan.jobs:
-        g.FillPolygon(brick, Array[PointF]([PointF(x, y) for x, y in job.points_px]))
-    brick.Dispose()
-    if plan.edge_joint_px > 0:
-        pen = Pen(colour(mortar_rgb), plan.edge_joint_px)
-        pen.LineJoin = LineJoin.Miter
-        for job in plan.jobs:
-            g.DrawPolygon(pen, Array[PointF]([PointF(x, y) for x, y in job.points_px]))
-        pen.Dispose()
+    out = render_flat_colour(plan, brick_rgb, mortar_rgb)
+    g = Graphics.FromImage(out)
+    g.InterpolationMode = InterpolationMode.NearestNeighbor
+    g.PixelOffsetMode = PixelOffsetMode.Half
 
     # shading: black where the shade is below flat, white where it is above
     g.SmoothingMode = getattr(SmoothingMode, "None")

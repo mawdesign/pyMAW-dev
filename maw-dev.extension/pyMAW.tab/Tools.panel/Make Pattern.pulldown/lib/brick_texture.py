@@ -25,6 +25,7 @@ FACE_LEVEL = {"brick": 0.62, "concrete": 0.66, "block": 0.66}
 
 DEFAULT_BRICK_HEX = "#91412F"
 DEFAULT_MORTAR_HEX = "#ECECEC"
+NEUTRAL_RGB = (0.72, 0.72, 0.72)
 
 
 def parse_hex(text):
@@ -129,6 +130,41 @@ def cell_pattern(entry_key, entry, width_mm, height_mm, mortar_mm):
     return pattern_cells.build_pattern(cells_key(entry_key, entry), **args)
 
 
+FALLBACK_DIMS = (230.0, 76.0, 10.0)     # width, height, joint (mm) of a standard brick
+
+
+def default_dims(entry_key, entry):
+    """(width, height, joint) in mm for the pattern swatch of a brickpats.yaml entry.
+
+    The entry's own `defaults: {width:, height:, mortar:}` first, then the defaults in the
+    cell catalog (unless the entry remaps values with cells_args), then a standard brick.
+    """
+    given = entry.get("defaults") or {}
+    spec = pattern_cells.load_catalog().get(cells_key(entry_key, entry), {})
+    catalog = {} if entry.get("cells_args") else spec.get("params", {})
+    return tuple(
+        float(given.get(name, catalog.get(name, fallback)))
+        for name, fallback in zip(("width", "height", "mortar"), FALLBACK_DIMS)
+    )
+
+
+def render_swatch(entry_key, entry, brick_hex, mortar_hex, size_px=100):
+    """Flat-colour picture of a pattern at its default dimensions, for the pattern palette.
+
+    Returns a System.Drawing.Bitmap no larger than size_px on a side.
+    """
+    width, height, mortar = default_dims(entry_key, entry)
+    pattern = cell_pattern(entry_key, entry, width, height, mortar)
+    if pattern.edge_joint:
+        mortar = max(mortar, 11.0)      # touching cells need a joint that survives the small size
+    plan = texture_atlas.plan_atlas(
+        pattern, "brick", ppm=1.0, max_px=size_px, mortar=mortar, min_size_mm=450.0, flat_level=0.5
+    )
+    brick = parse_hex(brick_hex) or parse_hex(DEFAULT_BRICK_HEX)
+    mortar_rgb = parse_hex(mortar_hex) or parse_hex(DEFAULT_MORTAR_HEX)
+    return texture_atlas.render_flat_colour(plan, brick, mortar_rgb)
+
+
 # ------------------------------------------------------------------ rendering
 def _plan(pattern, settings, apply_texture, mortar_mm, ppm, max_px, min_size_mm):
     flat = None if apply_texture else FACE_LEVEL[settings.material]
@@ -156,10 +192,16 @@ def render_bump(plan, settings, outline_px=0):
     return texture_atlas.render_atlas(plan, joint_level=settings.joint_level, outline_px=outline_px)
 
 
-def render_colour(plan, bump, settings):
-    """The bump atlas shown on the brick and mortar colours (System.Drawing.Bitmap)."""
-    brick = parse_hex(settings.brick_hex) or parse_hex(DEFAULT_BRICK_HEX)
-    mortar = parse_hex(settings.mortar_hex) or parse_hex(DEFAULT_MORTAR_HEX)
+def render_colour(plan, bump, settings, grey=False):
+    """The bump atlas shown on the brick and mortar colours (System.Drawing.Bitmap).
+
+    grey=True shows the same lighting on neutral grey instead, to judge the texture alone.
+    """
+    if grey:
+        brick = mortar = NEUTRAL_RGB
+    else:
+        brick = parse_hex(settings.brick_hex) or parse_hex(DEFAULT_BRICK_HEX)
+        mortar = parse_hex(settings.mortar_hex) or parse_hex(DEFAULT_MORTAR_HEX)
     return texture_atlas.render_colour_preview(plan, bump, brick, mortar, settings.relief)
 
 

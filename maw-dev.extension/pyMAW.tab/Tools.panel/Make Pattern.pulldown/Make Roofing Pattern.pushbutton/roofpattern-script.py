@@ -10,7 +10,6 @@ and Revit Material.
 
 # pyRevit Imports
 from pyrevit import revit, script, forms, DB
-from pyrevit.revit.db.transaction import Transaction
 
 # Required Imports
 import wpf
@@ -21,6 +20,8 @@ from math import pi, cos, sin, ceil, sqrt
 # Import Shared Config/Material Libraries
 import pattern_config
 import pattern_material
+import pattern_revit
+import pattern_utils
 
 # .NET Imports
 import clr
@@ -33,7 +34,6 @@ clr.AddReference("PresentationFramework")
 from System.Windows import Window
 from System import Uri
 from System.Windows.Media.Imaging import BitmapImage
-from System.Windows.Media import SolidColorBrush, Color as MediaColor
 
 # Get the directory of the currently running script
 PATH_SCRIPT = script.get_script_path()
@@ -44,114 +44,14 @@ IS_METRIC = CONFIG.get_option("metric", True)
 # --- CONVERSION FUNCTIONS ---
 
 
-def db_color_to_wpf_brush(db_color):
-    """Converts an Autodesk.Revit.DB.Color to a WPF.Media.Brush."""
-    if not db_color or not db_color.IsValid:
-        # Default to gray if invalid
-        return SolidColorBrush(MediaColor.FromRgb(192, 192, 192))
-    return SolidColorBrush(
-        MediaColor.FromRgb(db_color.Red, db_color.Green, db_color.Blue)
-    )
-
-
-def db_color_from_hex(hex_color_string):
-    """
-    Converts a hex color string (e.g., '#FF0000' or 'FF0000') to a DB.Color object.
-    """
-    # Remove the '#' if it exists
-    if hex_color_string.startswith("#"):
-        hex_color_string = hex_color_string[1:]
-
-    # Ensure the string is the correct length
-    if len(hex_color_string) == 8:
-        hex_color_string = hex_color_string[2:]  # remove alpha
-    elif len(hex_color_string) != 6:
-        raise ValueError("Invalid hex color string length. Expected 6 characters.")
-
-    # Extract R, G, B components and convert them to integers
-    r = int(hex_color_string[0:2], 16)
-    g = int(hex_color_string[2:4], 16)
-    b = int(hex_color_string[4:6], 16)
-
-    # Create and return the DB.Color object
-    return DB.Color(r, g, b)
-
-
-def hex_from_db_color(db_color):
-    # color_value = "#{:02X}{:02X}{:02X}".format(db_color.Red,db_color.Green,db_color.Blue)
-    # isn't working with IroPyton 2.7 so ...
-    r = db_color.Red
-    g = db_color.Green
-    b = db_color.Blue
-
-    # Use the reliable '%' formatting style
-    color_value = "#%02X%02X%02X" % (r, g, b)
-    return color_value
-
-
 def dim_from_string(dim_as_string):
-    """
-    Parses a string (e.g., "100", "1' 6\"", "7.5cm") into Revit's
-    internal units (decimal feet) and the current display units (mm or in).
-    Uses the user's current IS_METRIC setting to assume default units.
-
-    Returns:
-        (string, float): (value in current display units, value in internal units)
-                        e.g., ("100", 0.328) for "100mm" if IS_METRIC
-                        e.g., ("4", 0.333) for "4in" if not IS_METRIC
-                        Returns (None, None) on failure.
-    """
-    dim_as_string = dim_as_string.strip()
-    dim_int_units = None
-    dim_display_units = None
-
-    # If user just types a number, assume it's in the current unit system
-    if dim_as_string.replace(".", "").isdigit():
-        dim_as_string += " mm" if IS_METRIC else '"'
-    if (
-        dim_as_string.replace(".", "").replace("/", "").replace(" ", "").isdigit()
-        and not IS_METRIC
-    ):
-        dim_as_string += '"'
-
-    units = (
-        DB.Units(DB.UnitSystem.Metric)
-        if IS_METRIC
-        else DB.Units(DB.UnitSystem.Imperial)
-    )
-    unit_spec = DB.SpecTypeId.Length
-
-    # TryParse will handle conversions (e.g., "1ft" in Metric mode)
-    success, dim_int_units = DB.UnitFormatUtils.TryParse(
-        units, unit_spec, dim_as_string
-    )
-    if not success and not IS_METRIC:
-        success, dim_int_units = DB.UnitFormatUtils.TryParse(
-            units, DB.ForgeTypeId("autodesk.spec.aec:length-2.0.0"), dim_as_string + '"'
-        )
-
-    if success:
-        dim_display_units = get_display_unit(dim_int_units)
-        return dim_display_units, dim_int_units
-
-    return None, None
+    """Parse a dimension in the current unit system; see pattern_utils.dim_from_string."""
+    return pattern_utils.dim_from_string(dim_as_string, IS_METRIC)
 
 
 def get_display_unit(dim_int_units):
-    # Convert from internal feet to the user's selected display unit
-    if IS_METRIC:
-        unit_type = DB.UnitTypeId.Millimeters
-    else:
-        unit_type = DB.UnitTypeId.Inches
-    dim_display_units = DB.UnitUtils.ConvertFromInternalUnits(dim_int_units, unit_type)
-    dim_display_units = round(dim_display_units, 2)
-    if dim_display_units == int(dim_display_units):
-        dim_as_string = str(
-            int(dim_display_units)
-        )  # avoid decimal and zero if is whole number
-    else:
-        dim_as_string = str(dim_display_units)
-    return dim_as_string
+    """Internal feet to the current display unit; see pattern_utils.get_display_unit."""
+    return pattern_utils.get_display_unit(dim_int_units, IS_METRIC)
 
 
 # --- VALIDATION FUNCTIONS ---
@@ -226,26 +126,14 @@ def create_bitmap_from_row(image_size, color_row):
 
 def create_revit_fill_pattern(doc, pattern_name, profile_type, p_values):
     """
-    Creates or retrieves a Revit model fill pattern with parallel lines.
+    Creates or retrieves a Revit model fill pattern with parallel lines
+    (the creation itself is pattern_revit.create_model_fill_pattern).
     For Corrugated: Creates one line per repeat.
     For Trapezoidal: Creates two lines per repeat (at base of rib).
     For Ribbed: Creates one line per repeat.
     Returns (FillPatternElement, status_message)
     """
-    # Check if a model pattern with this name already exists
-    existing = DB.FillPatternElement.GetFillPatternElementByName(
-        doc, DB.FillPatternTarget.Model, pattern_name
-    )
-    if existing:
-        return existing, "already exists"
-
     try:
-        # Create the fill pattern definition
-        fill_pattern = DB.FillPattern(
-            pattern_name,
-            DB.FillPatternTarget.Model,
-            DB.FillPatternHostOrientation.ToHost,
-        )
         grids = []
         spacing_int = p_values["spacing"]
 
@@ -292,76 +180,9 @@ def create_revit_fill_pattern(doc, pattern_name, profile_type, p_values):
             grid1.SetSegments([])
             grids.append(grid1)
 
-        fill_pattern.SetFillGrids(grids)
-
-        # Create the fill pattern element inside a transaction
-        with Transaction("Create Fill Pattern: " + pattern_name) as rvt_transaction:
-            fill_pattern_element = DB.FillPatternElement.Create(doc, fill_pattern)
-
-        return fill_pattern_element, "created successfully"
+        return pattern_revit.create_model_fill_pattern(doc, pattern_name, grids)
     except Exception as e:
         return None, str(e)
-
-
-def create_filled_region_type(doc, filled_region_name, fill_pattern_element):
-    """
-    Creates a new FilledRegionType that uses the given fill pattern.
-    Returns (True/False, status_message)
-    """
-    # Check if a FilledRegionType with this name already exists
-    # - Create Filter:
-    param_id = DB.ElementId(DB.BuiltInParameter.ALL_MODEL_TYPE_NAME)
-    param_val = DB.ParameterValueProvider(param_id)
-    condition = DB.FilterStringEquals()
-    if revit.HOST_APP.is_older_than(2022):
-        filter_rule = DB.FilterStringRule(
-            param_val, condition, filled_region_name, True
-        )
-    else:
-        filter_rule = DB.FilterStringRule(param_val, condition, filled_region_name)
-
-    filled_region_filter = DB.ElementParameterFilter(filter_rule)
-    existing_type = (
-        DB.FilteredElementCollector(doc)
-        .OfClass(DB.FilledRegionType)
-        .WherePasses(filled_region_filter)
-        .FirstElement()
-    )
-    if existing_type:
-        return False, "already exists"
-
-    try:
-        with Transaction("Create Filled Region Type: " + filled_region_name) as t:
-            # Get a default type to duplicate
-            default_type_id = doc.GetDefaultElementTypeId(
-                DB.ElementTypeGroup.FilledRegionType
-            )
-            default_type = doc.GetElement(default_type_id)
-
-            if not default_type:
-                # Fallback to finding any solid fill
-                solid_fill_id = DB.FilledRegionType.GetBuiltInFilledRegionTypeId(
-                    DB.BuiltInFilledRegionType.SolidBlack
-                )
-                default_type = doc.GetElement(solid_fill_id)
-
-            new_type = default_type.Duplicate(filled_region_name)
-
-            # Set the foreground pattern
-            new_type.ForegroundPatternId = fill_pattern_element.Id
-            new_type.ForegroundPatternColor = DB.Color(0, 0, 0)  # Black lines
-
-            # Ensure background is transparent
-            new_type.BackgroundPatternId = DB.ElementId(-1)  # None
-            new_type.BackgroundPatternColor = DB.Color(0, 0, 0)  # Black
-            new_type.IsMasking = False
-
-            # Set Line Weight
-            new_type.LineWeight = 2
-
-        return True, "created successfully"
-    except Exception as e:
-        return False, str(e)
 
 
 # --- Normal Map Vector Functions ---
@@ -535,12 +356,12 @@ class RoofingForm(Window):
         # Get hex, default to "not set"
         color_ini = CONFIG.get_option("MaterialColor", "not set")
         if color_ini != "not set":
-            self.material_color = db_color_from_hex(color_ini)
+            self.material_color = pattern_utils.db_color_from_hex(color_ini)
         else:
-            self.material_color = db_color_from_hex("#D4D2C8")  # Default pastel grey
+            self.material_color = pattern_utils.db_color_from_hex("#D4D2C8")  # Default pastel grey
 
         # Set color swatch background
-        self.ColorSwatch.Background = db_color_to_wpf_brush(self.material_color)
+        self.ColorSwatch.Background = pattern_utils.db_color_to_wpf_brush(self.material_color)
 
         # Load image assets (Icons and Diagrams)
         # Assumes images are in the same folder as the script
@@ -611,11 +432,11 @@ class RoofingForm(Window):
         # Open the pyRevit color selection dialog
         new_color = forms.ask_for_color(default="#FFD4D2C8")
         if new_color:
-            db_color = db_color_from_hex(new_color)
+            db_color = pattern_utils.db_color_from_hex(new_color)
             if db_color and db_color.IsValid:
                 self.material_color = db_color
                 # Update the swatch background
-                self.ColorSwatch.Background = db_color_to_wpf_brush(db_color)
+                self.ColorSwatch.Background = pattern_utils.db_color_to_wpf_brush(db_color)
 
     def RoofType_Changed(self, sender, e):
         """Hides and shows input fields based on roof type selection."""
@@ -679,11 +500,11 @@ class RoofingForm(Window):
 
         # Save material color to config
         if self.material_color and self.material_color.IsValid:
-            if hex_from_db_color(self.material_color) != CONFIG.get_option(
+            if pattern_utils.hex_from_db_color(self.material_color) != CONFIG.get_option(
                 "MaterialColor", "not set"
             ):
                 CONFIG.set_option(
-                    "MaterialColor", hex_from_db_color(self.material_color)
+                    "MaterialColor", pattern_utils.hex_from_db_color(self.material_color)
                 )
                 script.save_config()
 
@@ -903,7 +724,7 @@ class RoofingForm(Window):
 
             if gen_fillregion:
                 if pattern_element:
-                    success, fr_reason = create_filled_region_type(
+                    success, fr_reason = pattern_utils.create_filled_region_type(
                         revit.doc, filled_region_name, pattern_element
                     )
                     if success:

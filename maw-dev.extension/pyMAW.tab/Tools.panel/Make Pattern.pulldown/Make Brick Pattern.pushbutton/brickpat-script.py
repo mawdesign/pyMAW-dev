@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # pyRevit Imports
-from pyrevit import script, forms
+from pyrevit import script, forms, revit
 
 # Required Imports
 import wpf
@@ -8,7 +8,11 @@ import os
 from pyrevit.coreutils import yaml
 
 # Import Shared Config/Material Libraries
+import pattern_config
+import pattern_material
+import pattern_revit
 import pattern_utils
+import pat_text
 import brick_texture
 import texture_editor
 
@@ -225,17 +229,25 @@ class BrickForm(Window):
         self.ShowDialog()
 
     def get_image_thumbnails(self):
-        """Returns a list of image thumbnail paths."""
-        thumbs = [
-            BrickThumb(
-                {
-                    "Name": pat,
-                    "ToolTip": pdef["name"],
-                    "Thumbnail": os.path.join(PATH_IMAGES, pdef["thumbnail"]),
-                }
+        """Pattern palette: a swatch drawn from each pattern's cells at its default dimensions,
+        in the current brick and mortar colours. Patterns without cells use their thumbnail file."""
+        thumbs = []
+        for pat, pdef in self.settings.items():
+            image = None
+            if brick_texture.has_cells(pat, pdef):
+                try:
+                    bmp = brick_texture.render_swatch(
+                        pat, pdef, self.tex.brick_hex, self.tex.mortar_hex
+                    )
+                    image = brick_texture.to_wpf_image(bmp)
+                    bmp.Dispose()
+                except Exception as ex:
+                    print("Swatch error for {}: {}".format(pat, ex))
+            if image is None:
+                image = BitmapImage(Uri(os.path.join(PATH_IMAGES, pdef["thumbnail"])))
+            thumbs.append(
+                BrickThumb({"Name": pat, "ToolTip": pdef["name"], "Image": image})
             )
-            for pat, pdef in self.settings.items()
-        ]
         return thumbs
 
     def _sync_colours(self):
@@ -378,8 +390,14 @@ class BrickForm(Window):
             pattern, mortar_mm, self.tex, self.apply_texture(), self.is_tile
         )
         if editor.show():
+            colours_changed = (editor.settings.brick_hex, editor.settings.mortar_hex) != (
+                self.tex.brick_hex,
+                self.tex.mortar_hex,
+            )
             self.tex = editor.settings
             self._sync_colours()
+            if colours_changed:
+                self.ImagePalette.ItemsSource = self.get_image_thumbnails()
             self.tex.save(CONFIG)
             script.save_config()
             self.refresh_thumbnail()
@@ -426,42 +444,19 @@ class BrickThumb(object):
     def __init__(self, thumb):
         self.PatternName = thumb["Name"]
         self.ToolTip = thumb["ToolTip"]
-        self.Thumbnail = BitmapImage(Uri(thumb["Thumbnail"]))
+        self.Thumbnail = thumb["Image"]
 
 
 # --- Texture output ---
 
 
-def save_bump_map(ui, entry, name_base, dims_internal):
-    """Render the bump map atlas for the selected pattern and save it as a PNG."""
-    if not brick_texture.has_cells(ui.selected_pattern_name, entry):
-        forms.alert(
-            "This pattern has no texture cell definition yet, so no bump map was made.",
-            title="Bump Map",
-        )
-        return
-    w_mm, h_mm, m_mm = [d * brick_texture.MM_PER_FOOT for d in dims_internal]
-    pattern = brick_texture.cell_pattern(ui.selected_pattern_name, entry, w_mm, h_mm, m_mm)
-    plan = brick_texture.make_plan(pattern, ui.tex, ui.gen_apply_texture, m_mm)
-
-    size_w, size_h = plan.size_mm
-    if not IS_METRIC:
-        size_w, size_h = size_w / 25.4, size_h / 25.4
-    size_name = "{:g}x{:g}{}".format(round(size_w, 2), round(size_h, 2), "mm" if IS_METRIC else "in")
-    path = forms.save_file(
-        file_ext="png",
-        default_name="{}_bump-{}".format(name_base, size_name),
-        title="Save bump map",
-    )
-    if not path:
-        return
-    bump = brick_texture.render_bump(plan, ui.tex)
+def save_bump(plan, settings, path):
+    """Render the bump map atlas for the plan and save it as a PNG."""
+    bump = brick_texture.render_bump(plan, settings)
     try:
         bump.Save(path, ImageFormat.Png)
     finally:
         bump.Dispose()
-    print("Bump map saved: {}".format(path))
-    print("Enter {} as the bump map size in the Revit material.".format(size_name))
 
 
 # --- Main execution ---
@@ -528,51 +523,124 @@ def make_brick_pattern():
             print(pat_content_math)
             print("-----------------------")
 
-            # --- 4. Get Naming Templates ---
-            # (Placeholder for next step)
-            # config = pattern_config.load_config(PATH_SCRIPT)
-            # ... get templates ...
+            # --- 4. Names ---
+            pat_name = pat_text.parse_pat(pat_content_math, brick_values["units"]).name
+            config = pattern_config.load_config(PATH_SCRIPT)
+            name_values = dict(brick_values)
+            name_values["pattern"] = ui.selected_pattern_name
+            name_values["typename"] = selected_pattern.get(
+                "typename", "{pattern}"
+            ).format(**name_values)
 
-            # --- 5. Run Generation Logic (Placeholders) ---
+            # --- 5. Texture atlas (needed for the maps and for the material) ---
+            plan = None
+            maps_note = ""
+            if ui.gen_normal or ui.gen_bump:
+                if brick_texture.has_cells(ui.selected_pattern_name, selected_pattern):
+                    w_mm, h_mm, m_mm = [
+                        d * brick_texture.MM_PER_FOOT for d in (w_int, h_int, m_int)
+                    ]
+                    cells = brick_texture.cell_pattern(
+                        ui.selected_pattern_name, selected_pattern, w_mm, h_mm, m_mm
+                    )
+                    plan = brick_texture.make_plan(
+                        cells, ui.tex, ui.gen_apply_texture, m_mm
+                    )
+                    size_w, size_h = plan.size_mm
+                    if not IS_METRIC:
+                        size_w, size_h = size_w / 25.4, size_h / 25.4
+                    name_values["size"] = "{:g}x{:g}".format(
+                        round(size_w, 2), round(size_h, 2)
+                    )
+                else:
+                    maps_note = "\n\nNo bump or normal map made: this pattern has no texture cell definition yet."
 
-            if ui.gen_pattern or ui.gen_fillregion or ui.gen_material:
-                # TODO: Create .pat file, then create FillPatternElement
-                print("TODO: Create Fill Pattern from .pat file")
-                # pattern_element, reason = create_revit_fill_pattern_from_pat(...)
-
-                if ui.gen_fillregion:
-                    # TODO: Create Filled Region
-                    print("TODO: Create Filled Region")
-                    # success, fr_reason = pattern_utils.create_filled_region_type(...)
-                    pass
-
-            if ui.gen_bump:
-                save_bump_map(
-                    ui,
-                    selected_pattern,
-                    "{}_{}x{}x{}".format(
-                        ui.selected_pattern_name,
-                        brick_values["width"],
-                        brick_values["height"],
-                        brick_values["mortar"],
-                    ),
-                    [w_int, h_int, m_int],
+            def name_for(key):
+                return pattern_config.get_template(config, "Brick Patterns", key).format(
+                    **name_values
                 )
 
-            if ui.gen_normal:
-                # TODO: Call normal map generator (same atlas as the bump map)
-                print("TODO: Generate Normal Map")
+            region_name = name_for("region_name")
+            material_name = name_for("material_name")
 
+            # --- 6. Fill pattern, filled region type ---
+            pattern_element = None
+            pattern_msg = region_msg = ""
+            if ui.gen_pattern or ui.gen_fillregion or ui.gen_material:
+                pattern_element, reason = pattern_revit.create_fill_pattern_from_pat(
+                    revit.doc, pat_content_math, pat_name, brick_values["units"]
+                )
+                if ui.gen_pattern:
+                    if pattern_element:
+                        pattern_msg = "\n\nFill Pattern '{}' {}.".format(pat_name, reason)
+                    else:
+                        pattern_msg = "\n\nFill Pattern '{}' not created (Reason: {}).".format(
+                            pat_name, reason
+                        )
+
+                if ui.gen_fillregion:
+                    if pattern_element:
+                        success, fr_reason = pattern_utils.create_filled_region_type(
+                            revit.doc, region_name, pattern_element
+                        )
+                        if success:
+                            region_msg = "\nFilled Region Type '{}' created successfully.".format(region_name)
+                        else:
+                            region_msg = "\nFilled Region Type '{}' not created (Reason: {}).".format(
+                                region_name, fr_reason
+                            )
+                    else:
+                        region_msg = "\nFilled Region Type '{}' not created (Fill Pattern '{}' could not be found or created).".format(
+                            region_name, pat_name
+                        )
+
+            # --- 7. Bump map (the normal map is still to do) ---
+            saved_msg = ""
+            bump_path = None
+            if plan and ui.gen_bump:
+                bump_path = forms.save_file(
+                    files_filter="PNG Image (*.png)|*.png",
+                    title="Save Bump Map Image",
+                    default_name=name_for("bump_map") + ".png",
+                )
+                if bump_path:
+                    save_bump(plan, ui.tex, bump_path)
+                    saved_msg = "Bump map saved:\n{}\n\nFor use in the Revit material editor, set the texture map size to:\nWidth: {:.2f} {unit}\nHeight: {:.2f} {unit}".format(
+                        bump_path, size_w, size_h, unit=brick_values["unit"]
+                    )
+            if plan and ui.gen_normal:
+                saved_msg += "\n\nNormal map not made: normal map generation is not implemented yet."
+
+            # --- 8. Material ---
+            material_msg = ""
             if ui.gen_material:
-                # TODO: Create material
-                print("TODO: Create Material")
-                # material, message = pattern_material.create_or_update_material(...)
-                pass
+                if not bump_path:
+                    material_msg = "\n\nMaterial creation skipped: 'Generate Bump Map' must be selected and a file saved."
+                elif not pattern_element:
+                    material_msg = "\n\nMaterial creation skipped: Fill Pattern '{}' could not be found or created.".format(
+                        pat_name
+                    )
+                else:
+                    material, message = pattern_material.create_or_update_material(
+                        revit.doc,
+                        material_name,
+                        ui.brick_color,
+                        pattern_element,
+                        bump_path,
+                        plan.size_mm[0] / brick_texture.MM_PER_FOOT,
+                        plan.size_mm[1] / brick_texture.MM_PER_FOOT,
+                        ui.mortar_color,
+                    )
+                    if material:
+                        material_msg = "\n\n" + message
+                    else:
+                        material_msg = "\n\nMaterial creation failed: " + message
 
-            forms.alert(
-                "Generation logic initiated. See console for details.",
-                title="Generation Started",
-            )
+            summary = (
+                saved_msg + maps_note + pattern_msg + region_msg + material_msg
+            ).strip()
+            if summary:
+                forms.alert(summary, title="Generation Complete")
 
         except Exception as e:
             # Catch errors during parsing or math eval

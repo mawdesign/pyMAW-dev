@@ -43,12 +43,15 @@ DEFAULT_TEMPLATES = {
         "ribbed_region_name": "Standing Seam {thickness}x{height}@{spacing}",
         "ribbed_material_name": "Roofing - Standing Seam {thickness}x{height}@{spacing}",
     },
-    # Brick Patterns (Placeholder for when you add them)
+    # Brick and tile patterns. Placeholders: {pattern} (brickpats.yaml key), {typename} (the
+    # pattern's typename from brickpats.yaml), {width}, {height}, {depth}, {mortar} (display
+    # units), {unit} (mm or in), {size} (bump map size, W x H). The Revit fill pattern name comes
+    # from the *header line of the pattern template.
     "Brick Patterns": {
-        "stretcher_normal_map": "Brick-Stretcher-{width}x{height}_normal_{size}mm",
-        "stretcher_bump_map": "Brick-Stretcher-{width}x{height}_bump_{size}mm",
-        "stretcher_pattern_name": "Brick Stretcher {width}x{height}",
-        "stretcher_region_name": "Brick Stretcher {width}x{height}",
+        "normal_map": "{pattern}_{width}x{height}x{mortar}_normal-{size}{unit}",
+        "bump_map": "{pattern}_{width}x{height}x{mortar}_bump-{size}{unit}",
+        "region_name": "{typename}",
+        "material_name": "{typename}",
     },
 }
 

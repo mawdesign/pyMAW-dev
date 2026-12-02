@@ -4,6 +4,13 @@
 Opened from the pattern dialog once the pattern and sizes are known. Edits a
 brick_texture.TextureSettings and shows the result lit on the chosen colours,
 always as a 2 x 2 tiling so seams show.
+
+The window has two boxes: Texture (what is saved in the bump map) and Preview
+(only how it is shown here: colours, lighting, show colour / show texture).
+
+TODO (not implemented yet): the colour choices should offer recently used colours,
+and connect to manufacturer colour lists, so brick and mortar colours can be picked
+from real products. See ../TODO.md.
 """
 from __future__ import division
 
@@ -52,6 +59,9 @@ class TextureEditor(Window):
         self._key = None
         self._plan = None
         self._bump = None
+        self._flat_key = None
+        self._flat_plan = None
+        self._flat_bump = None
 
         if tile_type:
             self.BrickLabel.Text = "Tile"
@@ -72,8 +82,11 @@ class TextureEditor(Window):
         self._update_labels()
 
         if not apply_texture:
+            # plain faces: only the joint depth and the preview colours matter
             self.NoteText.Visibility = Visibility.Visible
-            self.TextureGroup.IsEnabled = False
+            self.TexturePanel.IsEnabled = False
+            self.ShowTextureCheck.IsChecked = False
+            self.ShowTextureCheck.IsEnabled = False
 
         self.timer = DispatcherTimer()
         self.timer.Interval = TimeSpan.FromMilliseconds(RENDER_DELAY_MS)
@@ -81,6 +94,8 @@ class TextureEditor(Window):
 
         for slider in (self.PitsSlider, self.ScratchSlider, self.DepthSlider, self.ReliefSlider):
             slider.ValueChanged += self.on_changed
+        self.ShowColourCheck.Click += self.on_show_changed
+        self.ShowTextureCheck.Click += self.on_show_changed
         self.MaterialCombo.SelectionChanged += self.on_changed
         self.SeedInput.TextChanged += self.on_changed
         self.BrickHex.TextChanged += self.on_hex_changed
@@ -133,6 +148,13 @@ class TextureEditor(Window):
         self.timer.Stop()
         self.timer.Start()
 
+    def on_show_changed(self, sender, args):
+        """Show colour / show texture: at least one stays on, so the preview is never empty."""
+        if not self.ShowColourCheck.IsChecked and not self.ShowTextureCheck.IsChecked:
+            sender.IsChecked = True
+        self.ColourGrid.IsEnabled = bool(self.ShowColourCheck.IsChecked)
+        self.on_changed(sender, args)
+
     def on_hex_changed(self, sender, args):
         if not self._ready:
             return
@@ -171,36 +193,58 @@ class TextureEditor(Window):
 
     # ------------------------------------------------------------ rendering
     def _dispose_bump(self):
-        if self._bump is not None:
-            self._bump.Dispose()
-            self._bump = None
+        for name in ("_bump", "_flat_bump"):
+            bmp = getattr(self, name)
+            if bmp is not None:
+                bmp.Dispose()
+                setattr(self, name, None)
+
+    def _textured_atlas(self, s):
+        """(plan, bump) with the texture; rebuilt only when a texture setting changed."""
+        key = (s.material, s.pits, s.scratch, s.seed, round(s.joint_depth, 4))
+        if key != self._key or self._bump is None:
+            if self._bump is not None:
+                self._bump.Dispose()
+            self._plan = brick_texture.make_plan(
+                self.pattern, s, True, self.mortar_mm, ppm=2.0, max_px=PREVIEW_MAX_PX
+            )
+            self._bump = brick_texture.render_bump(self._plan, s)
+            self._key = key
+        return self._plan, self._bump
+
+    def _flat_atlas(self, s):
+        """(plan, bump) with plain faces, for showing the colours without the texture."""
+        key = (s.material, round(s.joint_depth, 4))
+        if key != self._flat_key or self._flat_bump is None:
+            if self._flat_bump is not None:
+                self._flat_bump.Dispose()
+            self._flat_plan = brick_texture.make_plan(
+                self.pattern, s, False, self.mortar_mm, ppm=2.0, max_px=PREVIEW_MAX_PX
+            )
+            self._flat_bump = brick_texture.render_bump(self._flat_plan, s)
+            self._flat_key = key
+        return self._flat_plan, self._flat_bump
 
     def refresh(self):
-        """Render the preview: a new bump atlas when the texture changed, else only the colour pass."""
+        """Render the preview: new bump atlases only when a texture setting changed."""
         self.StatusText.Text = "Rendering..."
         start = time.time()
         try:
             s = self.read_settings()
-            key = (s.material, s.pits, s.scratch, s.seed, round(s.joint_depth, 4))
-            if key != self._key or self._bump is None:
-                self._dispose_bump()
-                self._plan = brick_texture.make_plan(
-                    self.pattern, s, self.apply_texture, self.mortar_mm, ppm=2.0, max_px=PREVIEW_MAX_PX
-                )
-                self._bump = brick_texture.render_bump(self._plan, s)
-                self._key = key
-            colour = brick_texture.render_colour(self._plan, self._bump, s)
+            show_colour = bool(self.ShowColourCheck.IsChecked)
+            show_texture = bool(self.ShowTextureCheck.IsChecked) and self.apply_texture
+            plan, bump = self._textured_atlas(s) if show_texture else self._flat_atlas(s)
+            colour = brick_texture.render_colour(plan, bump, s, grey=not show_colour)
             tiled = brick_texture.tile_2x2(colour)
             self.PreviewImage.Source = brick_texture.to_wpf_image(tiled)
             colour.Dispose()
             tiled.Dispose()
             self.PlaceholderText.Visibility = Visibility.Collapsed
 
-            width_mm, height_mm = self._plan.size_mm
+            width_mm, height_mm = plan.size_mm  # same with or without the texture
             self.SizeText.Text = "Revit bump size: {:.2f} x {:.2f} mm".format(width_mm, height_mm)
             self.StatusText.Text = "{}x{} px per tile, {}x{} repeats, {:.2f} px/mm   ({:.2f} s)".format(
-                self._plan.width_px, self._plan.height_px, self._plan.repeats[0], self._plan.repeats[1],
-                self._plan.ppm, time.time() - start,
+                plan.width_px, plan.height_px, plan.repeats[0], plan.repeats[1], plan.ppm, time.time() - start,
             )
         except Exception as e:
             self.StatusText.Text = "Error: {}".format(e)

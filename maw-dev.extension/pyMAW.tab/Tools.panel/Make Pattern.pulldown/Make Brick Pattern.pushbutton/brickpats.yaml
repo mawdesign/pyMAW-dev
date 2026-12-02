@@ -58,9 +58,9 @@ OCTAGONS_SL:
     template: |
         *TILE_{width}x{width}OCTAGONAL, Octagonal {width} x {width}{unit} tiles with no grout
         ;%TYPE=MODEL
-        0,0,0,({width}/1.414214),({width}/1.414214),({width}/2.414214),-{width}
-        0,0,({width}/2.414214),({width}/1.414214),({width}/1.414214),({width}/2.414214),-{width}
-        90,0,0,({width}/1.414214),({width}/1.414214),({width}/2.414214),-{width}
-        90,({width}/2.414214),0,({width}/1.414214),({width}/1.414214),({width}/2.414214),-{width}
-        45,({width}/2.414214),({width}/2.414214),{width},{width},({width}/2.414214),-(({width}/2.414214)*1.414214)
-        -45,({width}/2.414214),0,{width},{width},({width}/2.414214),-(({width}/2.414214)*1.414214)
+        0,(0-(({width}/2.4142136)/2)),({width}/2),0,{width},({width}/2.4142136),(0-({width}-({width}/2.4142136)))
+        90,({width}/2),(0-(({width}/2.4142136)/2)),0,(0-{width}),({width}/2.4142136),(0-({width}-({width}/2.4142136)))
+        135,(({width}/2)+({width}/3.4142136)),({width}/2),(0-({width}/1.4142136)),(0-({width}/1.4142136)),({width}/2.4142136),(0-(({width}*1.4142136)-({width}/2.4142136)))
+        135,({width}/2),(({width}/2)-({width}/3.4142136)),(0-({width}/1.4142136)),(0-({width}/1.4142136)),({width}/2.4142136),(0-(({width}*1.4142136)-({width}/2.4142136)))
+        45,(({width}/2)-({width}/3.4142136)),({width}/2),({width}/1.4142136),(0-({width}/1.4142136)),({width}/2.4142136),(0-(({width}*1.4142136)-({width}/2.4142136)))
+        45,({width}/2),(({width}/2)-({width}/3.4142136)),({width}/1.4142136),(0-({width}/1.4142136)),({width}/2.4142136),(0-(({width}*1.4142136)-({width}/2.4142136)))
