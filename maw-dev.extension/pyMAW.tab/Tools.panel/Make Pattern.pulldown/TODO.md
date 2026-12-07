@@ -5,9 +5,8 @@
 - [ ] Colour selection: connect to manufacturer colour lists (brick, mortar, paver and
       block ranges) so a product can be picked by name; keep a user-editable list as the
       fallback. Hex boxes stay for pasting a value.
-- [ ] Normal map output (same atlas as the bump map). Needs a fast per-pixel path:
-      IronPython loops over a 1600 px atlas are too slow, so use LockBits with a
-      compiled helper, or derive it from the bump with GDI+ colour matrices.
+- [x] Normal map output, derived from the bump map on save. File only: it is never put
+      into a Revit material (that needs a different base material schema).
 - [ ] Per-pattern default texture material (e.g. tile patterns start on concrete).
 
 ## Next: pattern definitions
@@ -33,8 +32,12 @@
 - [ ] Map output helper (names from templates, one save dialog, normal + bump file names,
       "set the map size to ..." message, final summary). Roofing and brick both write this
       inline; a `pattern_output.py` would remove the duplication before a third tool copies it.
-- [ ] Material: normal map support, and a separate colour for the surface pattern lines
-      (done: `pattern_color`), plus an option to leave an existing material's colour alone.
+- [ ] Material: option to leave an existing material's colour alone.
+- [ ] Material finish should be configurable, e.g. glossy porcelain tiles against matte raw
+      brick. The brick tool now passes fixed matte values (`MATTE_GLOSSINESS`,
+      `MATTE_REFLECTIVITY`); `create_or_update_material` already takes `glossiness` and
+      `reflectivity`. Options: a finish choice in the texture editor, or a per-pattern default
+      in the yaml. Bump amount (fixed at 3.0) could join it.
 
 ## Wall patterns tool (weatherboard, board and batten)
 Would reuse: `pattern_cells` (cells for boards / battens), `texture_atlas` and `brick_texture`

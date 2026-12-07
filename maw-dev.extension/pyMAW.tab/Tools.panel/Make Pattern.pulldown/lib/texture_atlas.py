@@ -214,6 +214,69 @@ def render_atlas(plan, joint_level=0.5, texture_dir=None, outline_px=0):
     return bmp
 
 
+# --------------------------------------------------------------------- normal map
+NORMAL_DEPTH_MM = 10.0  # height from black to white in the bump map
+
+
+def normal_pixels(src, dst, w, h, slope):
+    """Fill dst (BGRA bytes) with the tangent-space normals of the grey BGRA image src.
+
+    slope turns a two-pixel height difference (0-255) into a gradient. Differences wrap at
+    the edges so the map stays seamless. Green points up (OpenGL convention). Plain Python:
+    each distinct gradient is normalised once and cached.
+    """
+    cache = {}
+    row = w * 4
+    for y in range(h):
+        here = y * row
+        up = ((y - 1) % h) * row
+        down = ((y + 1) % h) * row
+        for x in range(w):
+            i = x * 4
+            dx = int(src[here + (i - 4) % row]) - int(src[here + (i + 4) % row])
+            dy = int(src[down + i]) - int(src[up + i])
+            key = dx * 1024 + dy
+            bgr = cache.get(key)
+            if bgr is None:
+                nx, ny = dx * slope, dy * slope
+                length = (nx * nx + ny * ny + 1.0) ** 0.5
+                bgr = cache[key] = tuple(int(round((v / length + 1.0) * 127.5)) for v in (1.0, ny, nx))
+            o = here + i
+            dst[o], dst[o + 1], dst[o + 2] = bgr
+            dst[o + 3] = 255
+
+
+def render_normal_map(bump, ppm, depth_mm=NORMAL_DEPTH_MM):
+    """Normal map Bitmap from a grey bump Bitmap at ppm pixels per mm. IronPython only."""
+    import clr
+
+    clr.AddReference("System.Drawing")
+    from System import Array, Byte
+    from System.Drawing import Bitmap, Rectangle
+    from System.Drawing.Imaging import ImageLockMode, PixelFormat
+    from System.Runtime.InteropServices import Marshal
+
+    w, h = bump.Width, bump.Height
+    area = Rectangle(0, 0, w, h)
+    src = Array.CreateInstance(Byte, w * h * 4)  # 32bpp rows have no padding
+    dst = Array.CreateInstance(Byte, w * h * 4)
+    data = bump.LockBits(area, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb)
+    try:
+        Marshal.Copy(data.Scan0, src, 0, src.Length)
+    finally:
+        bump.UnlockBits(data)
+
+    normal_pixels(src, dst, w, h, depth_mm * ppm / (255.0 * 2.0))
+
+    out = Bitmap(w, h, PixelFormat.Format32bppArgb)
+    data = out.LockBits(area, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb)
+    try:
+        Marshal.Copy(dst, 0, data.Scan0, dst.Length)
+    finally:
+        out.UnlockBits(data)
+    return out
+
+
 # --------------------------------------------------------------------- colour preview
 SHADE_FLAT = 0.525      # relief shade of a flat brick face; lighter shades add light, darker add shadow
 DARK_GAIN = 2.5

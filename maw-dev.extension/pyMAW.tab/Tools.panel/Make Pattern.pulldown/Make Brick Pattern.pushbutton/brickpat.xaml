@@ -102,7 +102,9 @@
                     <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0" Grid.Row="0" Margin="10">
-                    <CheckBox Name="CheckNormal" Content="Generate Normal Map" IsChecked="True" Margin="0,0,0,8" Checked="Output_Changed" Unchecked="Output_Changed" />
+                    <CheckBox Name="CheckImage" Content="Generate Image Map" IsChecked="True" Margin="0,0,0,8"
+                              ToolTip="Brick and mortar colours as an image, for the material appearance." />
+                    <CheckBox Name="CheckNormal" Content="Generate Normal Map" IsChecked="False" Margin="0,0,0,8" Checked="Output_Changed" Unchecked="Output_Changed" />
                     <CheckBox Name="CheckBump" Content="Generate Bump Map" IsChecked="True" Margin="0,0,0,8" Checked="Output_Changed" Unchecked="Output_Changed" />
                     <CheckBox Name="CheckApplyTexture" Content="Apply Texture" IsChecked="True" Margin="20,0,0,8"
                               ToolTip="Add the pit, scratch and grain texture to the maps. Off gives plain faces with joints only."

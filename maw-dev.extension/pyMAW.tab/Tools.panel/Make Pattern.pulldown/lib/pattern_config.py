@@ -50,6 +50,7 @@ DEFAULT_TEMPLATES = {
     "Brick Patterns": {
         "normal_map": "{pattern}_{width}x{height}x{mortar}_normal-{size}{unit}",
         "bump_map": "{pattern}_{width}x{height}x{mortar}_bump-{size}{unit}",
+        "image_map": "{pattern}_{width}x{height}x{mortar}_image-{size}{unit}",
         "region_name": "{typename}",
         "material_name": "{typename}",
     },

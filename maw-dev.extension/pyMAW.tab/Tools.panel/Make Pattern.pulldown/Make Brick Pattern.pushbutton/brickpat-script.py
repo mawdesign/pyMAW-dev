@@ -5,6 +5,7 @@ from pyrevit import script, forms, revit
 # Required Imports
 import wpf
 import os
+import time
 from pyrevit.coreutils import yaml
 
 # Import Shared Config/Material Libraries
@@ -418,6 +419,7 @@ class BrickForm(Window):
         self.unit_is_metric = self.MetricRadioButton.IsChecked
 
         # --- Read Output Checkboxes (Placeholder) ---
+        self.gen_image = self.CheckImage.IsChecked
         self.gen_normal = self.CheckNormal.IsChecked
         self.gen_bump = self.CheckBump.IsChecked
         self.gen_pattern = self.CheckPattern.IsChecked
@@ -449,14 +451,24 @@ class BrickThumb(object):
 
 # --- Texture output ---
 
+# raw clay brick and concrete: almost no shine
+MATTE_GLOSSINESS = 0.1
+MATTE_REFLECTIVITY = (0.0, 0.05)
 
-def save_bump(plan, settings, path):
-    """Render the bump map atlas for the plan and save it as a PNG."""
-    bump = brick_texture.render_bump(plan, settings)
+
+def save_png(bitmap, path):
     try:
-        bump.Save(path, ImageFormat.Png)
+        bitmap.Save(path, ImageFormat.Png)
     finally:
-        bump.Dispose()
+        bitmap.Dispose()
+
+
+def ask_png_path(title, default_name):
+    return forms.save_file(
+        files_filter="PNG Image (*.png)|*.png",
+        title=title,
+        default_name=default_name + ".png",
+    )
 
 
 # --- Main execution ---
@@ -535,7 +547,7 @@ def make_brick_pattern():
             # --- 5. Texture atlas (needed for the maps and for the material) ---
             plan = None
             maps_note = ""
-            if ui.gen_normal or ui.gen_bump:
+            if ui.gen_image or ui.gen_normal or ui.gen_bump:
                 if brick_texture.has_cells(ui.selected_pattern_name, selected_pattern):
                     w_mm, h_mm, m_mm = [
                         d * brick_texture.MM_PER_FOOT for d in (w_int, h_int, m_int)
@@ -553,7 +565,7 @@ def make_brick_pattern():
                         round(size_w, 2), round(size_h, 2)
                     )
                 else:
-                    maps_note = "\n\nNo bump or normal map made: this pattern has no texture cell definition yet."
+                    maps_note = "\n\nNo image maps made: this pattern has no texture cell definition yet."
 
             def name_for(key):
                 return pattern_config.get_template(config, "Brick Patterns", key).format(
@@ -594,42 +606,69 @@ def make_brick_pattern():
                             region_name, pat_name
                         )
 
-            # --- 7. Bump map (the normal map is still to do) ---
+            # --- 7. Image, bump and normal maps ---
+            saved = []
+            image_path = bump_path = None
+            if plan and ui.gen_image:
+                image_path = ask_png_path("Save Image Map", name_for("image_map"))
+                if image_path:
+                    save_png(brick_texture.render_image_map(plan, ui.tex), image_path)
+                    saved.append(image_path)
+
+            if plan and (ui.gen_bump or ui.gen_normal):
+                if ui.gen_bump:
+                    bump_path = ask_png_path("Save Bump Map", name_for("bump_map"))
+                normal_path = None
+                if ui.gen_normal:
+                    normal_path = ask_png_path("Save Normal Map", name_for("normal_map"))
+                if bump_path or normal_path:
+                    bump = brick_texture.render_bump(plan, ui.tex)
+                    try:
+                        if bump_path:
+                            bump.Save(bump_path, ImageFormat.Png)
+                            saved.append(bump_path)
+                        if normal_path:
+                            started = time.time()
+                            save_png(
+                                brick_texture.render_normal_map(plan, bump), normal_path
+                            )
+                            saved.append(
+                                "{} ({:.1f} s)".format(normal_path, time.time() - started)
+                            )
+                    finally:
+                        bump.Dispose()
+
             saved_msg = ""
-            bump_path = None
-            if plan and ui.gen_bump:
-                bump_path = forms.save_file(
-                    files_filter="PNG Image (*.png)|*.png",
-                    title="Save Bump Map Image",
-                    default_name=name_for("bump_map") + ".png",
+            if saved:
+                saved_msg = "Saved:\n{}\n\nTexture map size:\nWidth: {:.2f} {unit}\nHeight: {:.2f} {unit}".format(
+                    "\n".join(saved), size_w, size_h, unit=brick_values["unit"]
                 )
-                if bump_path:
-                    save_bump(plan, ui.tex, bump_path)
-                    saved_msg = "Bump map saved:\n{}\n\nFor use in the Revit material editor, set the texture map size to:\nWidth: {:.2f} {unit}\nHeight: {:.2f} {unit}".format(
-                        bump_path, size_w, size_h, unit=brick_values["unit"]
-                    )
-            if plan and ui.gen_normal:
-                saved_msg += "\n\nNormal map not made: normal map generation is not implemented yet."
 
             # --- 8. Material ---
             material_msg = ""
             if ui.gen_material:
-                if not bump_path:
-                    material_msg = "\n\nMaterial creation skipped: 'Generate Bump Map' must be selected and a file saved."
-                elif not pattern_element:
+                if not pattern_element:
                     material_msg = "\n\nMaterial creation skipped: Fill Pattern '{}' could not be found or created.".format(
                         pat_name
                     )
                 else:
+                    map_w = map_h = None
+                    if plan:
+                        map_w, map_h = [
+                            d / brick_texture.MM_PER_FOOT for d in plan.size_mm
+                        ]
                     material, message = pattern_material.create_or_update_material(
                         revit.doc,
                         material_name,
                         ui.brick_color,
                         pattern_element,
                         bump_path,
-                        plan.size_mm[0] / brick_texture.MM_PER_FOOT,
-                        plan.size_mm[1] / brick_texture.MM_PER_FOOT,
+                        map_w,
+                        map_h,
                         ui.mortar_color,
+                        image_path,
+                        glossiness=MATTE_GLOSSINESS,
+                        reflectivity=MATTE_REFLECTIVITY,
                     )
                     if material:
                         material_msg = "\n\n" + message

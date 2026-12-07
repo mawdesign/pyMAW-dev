@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Shared library for creating and updating Revit Materials, specifically for applying surface patterns and appearance assets like bump maps with real-world scaling."""
+"""Shared library for creating and updating Revit Materials, specifically for applying surface patterns and appearance assets (image and bump maps) with real-world scaling."""
 
 # pyRevit Imports
 from pyrevit import revit, forms, DB
@@ -82,6 +82,36 @@ def _create_new_appearance_asset(doc, asset_name):
         return DB.ElementId.InvalidElementId
 
 
+def _set_bitmap(map_prop, path, width_ft, height_ft):
+    """Connect a UnifiedBitmap to the property and set its file, real-world size and offset."""
+    texture = map_prop.GetSingleConnectedAsset()
+    if not texture:
+        map_prop.AddConnectedAsset(DB.Visual.UnifiedBitmap.__name__)
+        texture = map_prop.GetSingleConnectedAsset()
+    if not texture:
+        print("Could not create or find connected texture asset.")
+        return
+
+    source_prop = texture.FindByName(DB.Visual.UnifiedBitmap.UnifiedbitmapBitmap)
+    if source_prop and source_prop.IsValidValue(path):
+        source_prop.Value = path
+    else:
+        print("Warning: could not set texture path: {}".format(path))
+
+    for name, value in (
+        # image scale seems to be in inches
+        (DB.Visual.UnifiedBitmap.TextureRealWorldScaleX, width_ft * 12),
+        (DB.Visual.UnifiedBitmap.TextureRealWorldScaleY, height_ft * 12),
+        (DB.Visual.UnifiedBitmap.TextureRealWorldOffsetX, 0.0),
+        (DB.Visual.UnifiedBitmap.TextureRealWorldOffsetY, 0.0),
+    ):
+        prop = texture.FindByName(name)
+        if prop:
+            prop.Value = value
+        else:
+            print("Could not find texture property '{}'".format(name))
+
+
 def create_or_update_material(
     doc,
     material_name,
@@ -91,13 +121,21 @@ def create_or_update_material(
     texture_real_world_width_int,
     texture_real_world_height_int,
     pattern_color=None,
+    image_map_path=None,
+    glossiness=0.5,
+    reflectivity=(0.2, 0.5),
 ):
     """Creates a new material or updates an existing one with graphics and appearance properties.
 
+    bump_map_path, image_map_path: either may be None. Without a bump map the bump channel
+    is switched off; without an image map the diffuse is the plain material colour. The
+    real-world size (decimal feet) applies to both and is only used when there is a map.
     pattern_color: DB.Color of the surface pattern lines (default black, as for roofing).
+    glossiness (0-1), reflectivity (at 0 deg, at 90 deg): the finish; defaults suit metal roofing.
     """
-    if not bump_map_path or not System.IO.File.Exists(bump_map_path):
-        return None, "Bump map file not found at path: {}".format(bump_map_path)
+    for label, path in (("Bump map", bump_map_path), ("Image map", image_map_path)):
+        if path and not System.IO.File.Exists(path):
+            return None, "{} file not found at path: {}".format(label, path)
 
     if not surface_pattern_element:
         return None, "Invalid surface pattern element provided."
@@ -161,7 +199,8 @@ def create_or_update_material(
                     DB.Visual.Generic.GenericDiffuseImageFade
                 )
                 if prop_double and prop_double.IsEditable:
-                    prop_double.Value = 0.0
+                    # share of the image shown over the plain colour
+                    prop_double.Value = 1.0 if image_map_path else 0.0
 
                 prop_double = editable_asset.FindByName(
                     DB.Visual.Generic.GenericBumpAmount
@@ -179,19 +218,19 @@ def create_or_update_material(
                     DB.Visual.Generic.GenericGlossiness
                 )
                 if prop_double and prop_double.IsEditable:
-                    prop_double.Value = 0.50
+                    prop_double.Value = glossiness
 
                 prop_double = editable_asset.FindByName(
                     DB.Visual.Generic.GenericReflectivityAt0deg
                 )
                 if prop_double and prop_double.IsEditable:
-                    prop_double.Value = 0.2
+                    prop_double.Value = reflectivity[0]
 
                 prop_double = editable_asset.FindByName(
                     DB.Visual.Generic.GenericReflectivityAt90deg
                 )
                 if prop_double and prop_double.IsEditable:
-                    prop_double.Value = 0.5
+                    prop_double.Value = reflectivity[1]
 
                 prop_color = editable_asset.FindByName(
                     DB.Visual.Generic.CommonTintColor
@@ -202,90 +241,38 @@ def create_or_update_material(
                 prop_color = editable_asset.FindByName(DB.Visual.Generic.GenericDiffuse)
                 if prop_color:
                     prop_color.SetValueAsColor(material_color)
-                    connected_color_asset = prop_color.GetSingleConnectedAsset()
-                    if connected_color_asset:
-                        # Find the target asset path property
-                        color_bitmap_property = connected_color_asset.FindByName(
-                            DB.Visual.UnifiedBitmap.UnifiedbitmapBitmap
-                        )  # AssetPropertyString
+                    if image_map_path:
+                        _set_bitmap(
+                            prop_color,
+                            image_map_path,
+                            texture_real_world_width_int,
+                            texture_real_world_height_int,
+                        )
+                    else:
                         # ensure no image from copied material asset
-                        if color_bitmap_property:
-                            color_bitmap_property.Value = ""
+                        connected = prop_color.GetSingleConnectedAsset()
+                        if connected:
+                            bitmap_prop = connected.FindByName(
+                                DB.Visual.UnifiedBitmap.UnifiedbitmapBitmap
+                            )
+                            if bitmap_prop:
+                                bitmap_prop.Value = ""
 
-                # --- Find the Bump Map Property ---
                 bump_map_prop = editable_asset.FindByName(
                     DB.Visual.Generic.GenericBumpMap
                 )
-                if not bump_map_prop:
-                    print("Could not find 'Generic.BumpMap' property")
-                    edit_scope.Cancel()
-                    return None, "Could not find 'Generic.BumpMap' property"
-
-                # --- Get or Create the Texture Asset (UnifiedBitmap) ---
-                texture_asset = None
-                if bump_map_prop.GetSingleConnectedAsset():
-                    texture_asset = bump_map_prop.GetSingleConnectedAsset()
-                else:
-                    # Create and connect a new UnifiedBitmap
-                    bump_map_prop.AddConnectedAsset(DB.Visual.UnifiedBitmap.__name__)
-                    texture_asset = bump_map_prop.GetSingleConnectedAsset()
-
-                # --- Edit the Texture Asset Properties (Merged Logic) ---
-                if texture_asset:
-                    # 1. Set the file path (from reference file)
-                    source_prop = texture_asset.FindByName(
-                        DB.Visual.UnifiedBitmap.UnifiedbitmapBitmap
+                if bump_map_path:
+                    if not bump_map_prop:
+                        edit_scope.Cancel()
+                        return None, "Could not find 'Generic.BumpMap' property"
+                    _set_bitmap(
+                        bump_map_prop,
+                        bump_map_path,
+                        texture_real_world_width_int,
+                        texture_real_world_height_int,
                     )
-                    if source_prop:
-                        if source_prop.IsValidValue(bump_map_path):
-                            source_prop.Value = bump_map_path
-                        else:
-                            print(
-                                "Warning: Invalid value for bump map path: {}".format(
-                                    bump_map_path
-                                )
-                            )
-                    else:
-                        print(
-                            "Could not find 'UnifiedBitmap.UnifiedbitmapBitmap' property"
-                        )
-
-                    scale_u_prop = texture_asset.FindByName(
-                        DB.Visual.UnifiedBitmap.TextureRealWorldScaleX
-                    )
-                    if scale_u_prop:
-                        scale_u_prop.Value = (
-                            texture_real_world_width_int
-                            * 12  # image scale seems to be in inches?
-                        )
-                    else:
-                        print("Could not find 'UnifiedBitmap.RealWorldScaleU' property")
-
-                    scale_v_prop = texture_asset.FindByName(
-                        DB.Visual.UnifiedBitmap.TextureRealWorldScaleY
-                    )
-                    if scale_v_prop:
-                        scale_v_prop.Value = (
-                            texture_real_world_height_int
-                            * 12  # image scale seems to be in inches?
-                        )
-                    else:
-                        print("Could not find 'UnifiedBitmap.RealWorldScaleV' property")
-
-                    # 4. Set Offset to 0
-                    offset_u_prop = texture_asset.FindByName(
-                        DB.Visual.UnifiedBitmap.TextureRealWorldOffsetX
-                    )
-                    if offset_u_prop:
-                        offset_u_prop.Value = 0.0
-
-                    offset_v_prop = texture_asset.FindByName(
-                        DB.Visual.UnifiedBitmap.TextureRealWorldOffsetY
-                    )
-                    if offset_v_prop:
-                        offset_v_prop.Value = 0.0
-                else:
-                    print("Could not create or find connected texture asset.")
+                elif bump_map_prop and bump_map_prop.GetSingleConnectedAsset():
+                    bump_map_prop.RemoveConnectedAsset()
 
                 # Commit the changes to the asset
                 edit_scope.Commit(True)

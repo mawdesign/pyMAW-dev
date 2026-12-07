@@ -192,6 +192,18 @@ def render_bump(plan, settings, outline_px=0):
     return texture_atlas.render_atlas(plan, joint_level=settings.joint_level, outline_px=outline_px)
 
 
+def render_image_map(plan, settings):
+    """Unlit brick and mortar colours (System.Drawing.Bitmap) for the material's diffuse image."""
+    brick = parse_hex(settings.brick_hex) or parse_hex(DEFAULT_BRICK_HEX)
+    mortar = parse_hex(settings.mortar_hex) or parse_hex(DEFAULT_MORTAR_HEX)
+    return texture_atlas.render_flat_colour(plan, brick, mortar)
+
+
+def render_normal_map(plan, bump):
+    """Normal map (System.Drawing.Bitmap) derived from the bump atlas."""
+    return texture_atlas.render_normal_map(bump, plan.ppm)
+
+
 def render_colour(plan, bump, settings, grey=False):
     """The bump atlas shown on the brick and mortar colours (System.Drawing.Bitmap).
 
