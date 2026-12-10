@@ -2,12 +2,16 @@
 """Import Materials From Excel.
 
 Round-trip companion to Export Materials To Excel.
+
+Shift-click runs it as an update: choose the columns, materials and actions
+to apply, and add/rename rows update existing materials instead of failing.
 """
 
 # # -------------- Standard Library Imports --------------
 import traceback
 
 # # ------------------ pyRevit Imports -------------------
+from pyrevit import EXEC_PARAMS
 from pyrevit import forms
 from pyrevit import revit
 from pyrevit import DB
@@ -51,6 +55,9 @@ TEXT_FIELDS = [
     ("comments", DB.BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS),
 ]
 
+KEY_COLUMNS = ("material name", "action", "old material name", "_row")
+UPDATE_SUFFIX = {"add": " (or update)", "rename": " (or update)"}
+
 
 # ----------------------------------------------------------------------
 # Material Handling
@@ -88,10 +95,12 @@ def update_material_properties(material, data, pattern_lookup):
             set_colour_property(material, colour_prop, data[colour_header])
 
 
-def add_material(doc, data, pattern_lookup, material_lookup):
+def add_material(doc, data, pattern_lookup, material_lookup, update_existing=False):
     material_name = data.get("material name")
 
     if material_name in material_lookup:
+        if update_existing:
+            return update_material(data, pattern_lookup, material_lookup)
         raise Exception("Material already exists: {}".format(material_name))
 
     material = doc.GetElement(DB.Material.Create(doc, material_name))
@@ -101,10 +110,13 @@ def add_material(doc, data, pattern_lookup, material_lookup):
     return material
 
 
-def rename_material(data, pattern_lookup, material_lookup):
+def rename_material(data, pattern_lookup, material_lookup, update_existing=False):
     old_name = data.get("old material name")
     new_name = data.get("material name")
     material = material_lookup.get(old_name)
+
+    if not material and update_existing and new_name in material_lookup:
+        return update_material(data, pattern_lookup, material_lookup)
 
     if not material:
         raise Exception("Material not found: {}".format(old_name))
@@ -161,9 +173,155 @@ def get_action(data, material_lookup):
 
 
 # ----------------------------------------------------------------------
+# Update Mode Selection
+# ----------------------------------------------------------------------
+class Choice(object):
+    def __init__(self, item, name):
+        self.item = item
+        self.name = name
+
+
+def pick_items(items, title, label=str):
+    """Checkbox form with everything ticked; returns chosen items or None."""
+    options = [
+        forms.TemplateListItem(
+            Choice(item, label(item)), checked=True, name_attr="name"
+        )
+        for item in items
+    ]
+    chosen = forms.SelectFromList.show(
+        options, title=title, multiselect=True, button_name="Apply"
+    )
+    if not chosen:
+        return None
+    return [choice.item for choice in chosen]
+
+
+def pick_columns(headers):
+    columns = [header for header in headers if header not in KEY_COLUMNS]
+    if not columns:
+        forms.alert("No columns available to update.", warn_icon=True)
+        return None
+    return pick_items(columns, "Columns to Apply")
+
+
+def row_label(row):
+    name = row.get("material name") or row.get("old material name")
+    return "{} [{}]".format(name, row["_action"])
+
+
+def action_label(action):
+    return action + UPDATE_SUFFIX.get(action, "")
+
+
+def select_update_rows(rows, material_lookup):
+    """Prompt for materials, then actions relevant to them; returns rows or None."""
+    candidates = []
+    for row in rows:
+        action = get_action(row, material_lookup)
+        if action:
+            row["_action"] = action
+            candidates.append(row)
+
+    if not candidates:
+        forms.alert("No rows with an action to apply.", warn_icon=True)
+        return None
+
+    chosen = pick_items(candidates, "Materials to Update", row_label)
+    if not chosen:
+        return None
+
+    actions = sorted(set(row["_action"] for row in chosen))
+    if len(actions) > 1:
+        actions = pick_items(actions, "Actions to Apply", action_label)
+        if not actions:
+            return None
+
+    return [row for row in chosen if row["_action"] in actions]
+
+
+def restrict_columns(rows, columns):
+    keep = set(columns) | set(KEY_COLUMNS) | set(["_action"])
+    return [dict((k, v) for k, v in row.items() if k in keep) for row in rows]
+
+
+# ----------------------------------------------------------------------
 # Excel Import
 # ----------------------------------------------------------------------
-def import_materials():
+def apply_rows(doc, rows, pattern_lookup, material_lookup, update_mode):
+    counts = {"add": 0, "rename": 0, "update": 0, "delete": 0, "skip": 0}
+    errors = []
+    total = len(rows)
+
+    with revit.Transaction("Update Materials" if update_mode else "Import Materials"):
+        with forms.ProgressBar(
+            title="Materials ({value}/{max_value})", cancellable=True
+        ) as pb:
+            for i, data in enumerate(rows, 1):
+                if pb.cancelled:
+                    forms.alert("Import cancelled.")
+                    break
+
+                row = data["_row"]
+                try:
+                    action = get_action(data, material_lookup)
+                    pb.update_progress(i, total)
+                    pb.title = "{}: {} ({}/{})".format(
+                        action.upper() if action else "SKIPPING",
+                        data.get("material name") or data.get("old material name"),
+                        i,
+                        total,
+                    )
+
+                    if not action:
+                        counts["skip"] += 1
+                    elif action == "add":
+                        add_material(
+                            doc, data, pattern_lookup, material_lookup, update_mode
+                        )
+                        counts["add"] += 1
+                    elif action == "rename":
+                        rename_material(
+                            data, pattern_lookup, material_lookup, update_mode
+                        )
+                        counts["rename"] += 1
+                    elif action == "update":
+                        update_material(data, pattern_lookup, material_lookup)
+                        counts["update"] += 1
+                    elif action == "delete":
+                        delete_material(doc, data, material_lookup)
+                        counts["delete"] += 1
+                    else:
+                        errors.append("Row {}: Unknown action '{}'".format(row, action))
+
+                except Exception as ex:
+                    errors.append(
+                        "Row {}: {}\n{}".format(row, ex, traceback.format_exc())
+                    )
+
+    return counts, errors
+
+
+def report(counts, errors, update_mode):
+    summary = [
+        "Added: {}".format(counts["add"]),
+        "Renamed: {}".format(counts["rename"]),
+        "Updated: {}".format(counts["update"]),
+        "Deleted: {}".format(counts["delete"]),
+        "Skipped: {} (no action specified)".format(counts["skip"]),
+        "Errors: {}".format(len(errors)),
+    ]
+
+    if errors:
+        summary.append("\nErrors:\n" + "\n".join(errors[:20]))
+
+    forms.alert(
+        "\n".join(summary),
+        title="Material Update Complete" if update_mode else "Material Import Complete",
+    )
+
+
+def import_materials(update_mode=False):
     doc = revit.doc
 
     filepath = forms.pick_file(file_ext="xlsx", title="Select Material Spreadsheet")
@@ -187,71 +345,27 @@ def import_materials():
 
     material_lookup = revitmaterials.get_materials_by_name(doc)
     pattern_lookup = revitmaterials.get_fill_patterns_by_name(doc)
-
-    counts = {"add": 0, "rename": 0, "update": 0, "delete": 0, "skip": 0}
-    errors = []
     rows = sheet["rows"]
-    total = len(rows)
 
-    with revit.Transaction("Import Materials"):
-        with forms.ProgressBar(
-            title="Materials ({value}/{max_value})", cancellable=True
-        ) as pb:
-            for i, data in enumerate(rows, 1):
-                if pb.cancelled:
-                    forms.alert("Import cancelled.")
-                    break
+    if update_mode:
+        columns = pick_columns(sheet["headers"])
+        if not columns:
+            return
+        rows = select_update_rows(rows, material_lookup)
+        if not rows:
+            return
+        rows = restrict_columns(rows, columns)
 
-                row = data["_row"]
-                try:
-                    action = get_action(data, material_lookup)
-                    pb.update_progress(i, total)
-                    pb.title = "{}: {} ({}/{})".format(
-                        action.upper() if action else "SKIPPING",
-                        data.get("material name") or data.get("old material name"),
-                        i,
-                        total,
-                    )
+    counts, errors = apply_rows(doc, rows, pattern_lookup, material_lookup, update_mode)
+    report(counts, errors, update_mode)
 
-                    if not action:
-                        counts["skip"] += 1
-                    elif action == "add":
-                        add_material(doc, data, pattern_lookup, material_lookup)
-                        counts["add"] += 1
-                    elif action == "rename":
-                        rename_material(data, pattern_lookup, material_lookup)
-                        counts["rename"] += 1
-                    elif action == "update":
-                        update_material(data, pattern_lookup, material_lookup)
-                        counts["update"] += 1
-                    elif action == "delete":
-                        delete_material(doc, data, material_lookup)
-                        counts["delete"] += 1
-                    else:
-                        errors.append("Row {}: Unknown action '{}'".format(row, action))
 
-                except Exception as ex:
-                    errors.append(
-                        "Row {}: {}\n{}".format(row, ex, traceback.format_exc())
-                    )
-
-    summary = [
-        "Added: {}".format(counts["add"]),
-        "Renamed: {}".format(counts["rename"]),
-        "Updated: {}".format(counts["update"]),
-        "Deleted: {}".format(counts["delete"]),
-        "Skipped: {} (no action specified)".format(counts["skip"]),
-        "Errors: {}".format(len(errors)),
-    ]
-
-    if errors:
-        summary.append("\nErrors:\n" + "\n".join(errors[:20]))
-
-    forms.alert("\n".join(summary), title="Material Import Complete")
+def main():
+    try:
+        import_materials(update_mode=bool(EXEC_PARAMS.config_mode))
+    except Exception:
+        print(traceback.format_exc())
 
 
 if __name__ == "__main__":
-    try:
-        import_materials()
-    except Exception:
-        print(traceback.format_exc())
+    main()

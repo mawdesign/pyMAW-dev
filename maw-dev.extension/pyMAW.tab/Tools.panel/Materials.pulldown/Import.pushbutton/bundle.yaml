@@ -1,5 +1,8 @@
-title: Import Materials List
-tooltip: Import materials from an Excel spreadsheet into the current project
+title: Import Materials List ●
+tooltip: |-
+  Import materials from an Excel spreadsheet into the current project.
+
+  Shift-click: Update existing materials from a spreadsheet, choosing the columns, materials and actions to apply.
 author: "Michael Warwick\nMAW Design"
 min_revit_version: 2021
 context: doc-project
