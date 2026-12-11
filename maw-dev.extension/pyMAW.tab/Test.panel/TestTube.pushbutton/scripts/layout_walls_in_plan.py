@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""
-Layout Walls In Plan
-Draws all basic wall types into the active floor plan in a 1m x 1m grid.
+"""Layout Walls In Plan.
+
+Draws the selected wall types into the active floor plan in a grid.
 """
 
 # # -------------- Standard Library Imports --------------
@@ -18,9 +18,47 @@ from pyrevit import DB
 
 logger = script.get_logger()
 
+GRID_SPACING_MM = 1000.0
+WALL_LENGTH_MM = 900.0
+WALL_HEIGHT_MM = 2500.0
+LOCATION_LINE_FINISH_INTERIOR = 5
+
 
 def mm_to_ft(mm):
     return mm / 304.8
+
+
+class WallTypeChoice(object):
+    def __init__(self, wall_type):
+        self.wall_type = wall_type
+        self.is_basic = wall_type.Kind == DB.WallKind.Basic
+        name = DB.Element.Name.__get__(wall_type)
+        self.name = name if self.is_basic else "{} [{}]".format(name, wall_type.Kind)
+
+
+def pick_wall_types(doc):
+    wall_types = (
+        DB.FilteredElementCollector(doc)
+        .OfClass(DB.WallType)
+        .WhereElementIsElementType()
+        .ToElements()
+    )
+    choices = sorted(
+        (WallTypeChoice(wt) for wt in wall_types),
+        key=lambda c: (not c.is_basic, c.name),
+    )
+    options = [
+        forms.TemplateListItem(c, checked=c.is_basic, name_attr="name") for c in choices
+    ]
+    selected = forms.SelectFromList.show(
+        options,
+        title="Wall Types to Lay Out",
+        multiselect=True,
+        button_name="Lay Out",
+    )
+    if not selected:
+        return []
+    return [c.wall_type for c in selected]
 
 
 def layout_walls_in_plan():
@@ -45,39 +83,25 @@ def layout_walls_in_plan():
         )
         return
 
-    # 2. Collect all Basic Wall Types
-    wall_types = (
-        DB.FilteredElementCollector(doc)
-        .OfClass(DB.WallType)
-        .WhereElementIsElementType()
-        .ToElements()
-    )
-    basic_wall_types = [wt for wt in wall_types if wt.Kind == DB.WallKind.Basic]
+    # 2. Select wall types
+    wall_types = pick_wall_types(doc)
 
-    if not basic_wall_types:
-        forms.alert(
-            "No basic wall types found in the project.", title="Error", warn_icon=True
-        )
+    if not wall_types:
         return
 
-    # Sort wall types alphabetically for a neat layout
-    basic_wall_types.sort(key=lambda x: DB.Element.Name.__get__(x))
-
     # 3. Calculate Grid Dimensions
-    total_walls = len(basic_wall_types)
+    total_walls = len(wall_types)
     cols = int(math.ceil(math.sqrt(total_walls)))
 
-    spacing_ft = mm_to_ft(1000.0)  # 1m spacing
-    wall_len_ft = mm_to_ft(900.0)  # 900mm length
-    offset_x_ft = (
-        spacing_ft - wall_len_ft
-    ) / 2.0  # Center the 900mm wall in the 1000mm grid column
-    wall_height_ft = mm_to_ft(2500.0)  # 2m default height for representation
+    spacing_ft = mm_to_ft(GRID_SPACING_MM)
+    wall_len_ft = mm_to_ft(WALL_LENGTH_MM)
+    offset_x_ft = (spacing_ft - wall_len_ft) / 2.0  # Center the wall in the grid column
+    wall_height_ft = mm_to_ft(WALL_HEIGHT_MM)
 
     walls_created = 0
 
     with revit.Transaction("Layout Wall Types Grid"):
-        for i, wt in enumerate(basic_wall_types):
+        for i, wt in enumerate(wall_types):
             col = i % cols
             row = i // cols
 
@@ -102,7 +126,7 @@ def layout_walls_in_plan():
                 # Change location line to Finish Face: Interior (BuiltIn Enum 5)
                 loc_param = wall.get_Parameter(DB.BuiltInParameter.WALL_KEY_REF_PARAM)
                 if loc_param:
-                    loc_param.Set(5)
+                    loc_param.Set(LOCATION_LINE_FINISH_INTERIOR)
 
                 # Disallow joins
                 DB.WallUtils.DisallowWallJoinAtEnd(wall, 0)
@@ -111,7 +135,7 @@ def layout_walls_in_plan():
                 # Re-apply the curve so the wall shifts to put the Internal face exactly on the line
                 wall.Location.Curve = line
 
-                # 7. Place Tag in the center of the 1m grid cell
+                # 7. Place Tag in the center of the grid cell
                 center_pt = DB.XYZ(
                     col * spacing_ft + (spacing_ft / 2.0),
                     cell_y - (spacing_ft / 2.0),
