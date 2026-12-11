@@ -240,9 +240,19 @@ def select_update_rows(rows, material_lookup):
     return [row for row in chosen if row["_action"] in actions]
 
 
-def restrict_columns(rows, columns):
+def restrict_columns(rows, columns, material_lookup):
+    """Limit rows to the chosen columns, except new materials keep every column.
+
+    A material that will be created has no existing settings to preserve, so
+    all its columns are applied rather than leaving defaults.
+    """
     keep = set(columns) | set(KEY_COLUMNS) | set(["_action"])
-    return [dict((k, v) for k, v in row.items() if k in keep) for row in rows]
+    return [
+        row
+        if row["_action"] == "add" and row.get("material name") not in material_lookup
+        else dict((k, v) for k, v in row.items() if k in keep)
+        for row in rows
+    ]
 
 
 # ----------------------------------------------------------------------
@@ -354,18 +364,14 @@ def import_materials(update_mode=False):
         rows = select_update_rows(rows, material_lookup)
         if not rows:
             return
-        rows = restrict_columns(rows, columns)
+        rows = restrict_columns(rows, columns, material_lookup)
 
     counts, errors = apply_rows(doc, rows, pattern_lookup, material_lookup, update_mode)
     report(counts, errors, update_mode)
 
 
-def main():
+if __name__ == "__main__":
     try:
         import_materials(update_mode=bool(EXEC_PARAMS.config_mode))
     except Exception:
         print(traceback.format_exc())
-
-
-if __name__ == "__main__":
-    main()
