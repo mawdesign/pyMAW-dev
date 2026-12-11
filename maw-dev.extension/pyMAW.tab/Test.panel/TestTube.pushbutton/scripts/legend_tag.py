@@ -209,6 +209,170 @@ class LegendAndAnnoFilter(ISelectionFilter):
         return False
 
 
+instances_cache = {}
+
+
+def get_instances(type_elem):
+    """Model instances of a type, cached per type id."""
+    t_id = type_elem.Id.IntegerValue
+    if t_id in instances_cache:
+        return instances_cache[t_id]
+    cat_id = type_elem.Category.Id
+    all_cat_instances = (
+        DB.FilteredElementCollector(doc)
+        .OfCategoryId(cat_id)
+        .WhereElementIsNotElementType()
+        .ToElements()
+    )
+    matched = [i for i in all_cat_instances if i.GetTypeId().IntegerValue == t_id]
+    instances_cache[t_id] = matched
+    return matched
+
+
+def tag_annotation(anno, legend_comp, warnings):
+    """Populate a Generic Annotation from the type a Legend Component shows.
+
+    Must be called inside a transaction. Numeric mismatches are appended to
+    `warnings`. Returns False if the legend component has no usable type.
+    """
+    lc_param = legend_comp.get_Parameter(DB.BuiltInParameter.LEGEND_COMPONENT)
+    if not lc_param:
+        return False
+
+    target_type_id = lc_param.AsElementId()
+    if target_type_id == DB.ElementId.InvalidElementId:
+        return False
+
+    target_type = doc.GetElement(target_type_id)
+    if not target_type:
+        return False
+
+    instances = get_instances(target_type)
+
+    for param in anno.Parameters:
+        if param.IsReadOnly:
+            continue
+        p_name = param.Definition.Name
+
+        # Rule: STRUCTURE Template Parsing
+        if p_name == "STRUCTURE":
+            anno_type = doc.GetElement(anno.GetTypeId())
+            if anno_type:
+                template_param = anno_type.LookupParameter("STRUCTURE TEMPLATE")
+                if template_param and template_param.AsString():
+                    struct = (
+                        target_type.GetCompoundStructure()
+                        if hasattr(target_type, "GetCompoundStructure")
+                        else None
+                    )
+                    if struct:
+                        param.Set(
+                            format_structure_template(
+                                struct, template_param.AsString(), doc
+                            )
+                        )
+                    else:
+                        if param.StorageType == DB.StorageType.String:
+                            param.Set("")
+            continue
+
+        # Rule: COUNT
+        if p_name == "COUNT":
+            if param.StorageType == DB.StorageType.Integer:
+                param.Set(len(instances))
+            elif param.StorageType == DB.StorageType.Double:
+                param.Set(float(len(instances)))
+            else:
+                param.Set(str(len(instances)))
+            continue
+
+        target_param = ""
+        sources = []
+        source_type_label = ""
+        target_is_type = False
+        is_handled = False
+
+        # Prefix Rules Check
+        if p_name.startswith("TYPE "):
+            (
+                target_param,
+                sources,
+                source_type_label,
+                target_is_type,
+                is_handled,
+            ) = p_name[5:], [target_type], "TYPE", True, True
+        elif p_name.startswith("ITEM TYPE "):
+            (
+                target_param,
+                sources,
+                source_type_label,
+                target_is_type,
+                is_handled,
+            ) = p_name[10:], instances, "ITEM TYPE", True, True
+        elif p_name.startswith("ITEM "):
+            (
+                target_param,
+                sources,
+                source_type_label,
+                target_is_type,
+                is_handled,
+            ) = p_name[5:], instances, "ITEM", False, True
+        elif p_name.startswith("HOST TYPE "):
+            sources = [h for h in (get_host(i) for i in instances) if h]
+            target_param, source_type_label, target_is_type, is_handled = (
+                p_name[10:],
+                "HOST TYPE",
+                True,
+                True,
+            )
+        elif p_name.startswith("HOST "):
+            sources = [h for h in (get_host(i) for i in instances) if h]
+            target_param, source_type_label, target_is_type, is_handled = (
+                p_name[5:],
+                "HOST",
+                False,
+                True,
+            )
+
+        # Extract, Convert, and Set
+        if is_handled and target_param:
+            vals = (
+                get_source_values(
+                    sources, target_param, param.StorageType, target_is_type
+                )
+                if sources
+                else []
+            )
+            if vals:
+                if param.StorageType == DB.StorageType.String:
+                    param.Set(", ".join(sorted([str(v) for v in vals])))
+                else:
+                    if len(vals) > 1:
+                        t_name = target_type.get_Parameter(
+                            DB.BuiltInParameter.SYMBOL_NAME_PARAM
+                        )
+                        t_name_str = (
+                            t_name.AsString()
+                            if t_name
+                            else getattr(target_type, "Name", "Unknown")
+                        )
+                        warnings.append(
+                            "- [{}] {}: '{}' found {} numeric variations. First value applied.".format(
+                                t_name_str,
+                                source_type_label,
+                                target_param,
+                                len(vals),
+                            )
+                        )
+                    param.Set(vals[0])
+            else:
+                # Blank out the value cleanly if the requested parameter is empty/doesn't exist
+                if param.StorageType == DB.StorageType.String:
+                    param.Set("")
+
+    return True
+
+
 def main():
     selection = revit.get_selection().elements
 
@@ -245,23 +409,6 @@ def main():
             exitscript=True,
         )
 
-    instances_cache = {}
-
-    def get_instances(type_elem):
-        t_id = type_elem.Id.IntegerValue
-        if t_id in instances_cache:
-            return instances_cache[t_id]
-        cat_id = type_elem.Category.Id
-        all_cat_instances = (
-            DB.FilteredElementCollector(doc)
-            .OfCategoryId(cat_id)
-            .WhereElementIsNotElementType()
-            .ToElements()
-        )
-        matched = [i for i in all_cat_instances if i.GetTypeId().IntegerValue == t_id]
-        instances_cache[t_id] = matched
-        return matched
-
     tagged_count = 0
     warnings = []
 
@@ -285,142 +432,8 @@ def main():
             if not nearest_lc:
                 continue
 
-            lc_param = nearest_lc.get_Parameter(DB.BuiltInParameter.LEGEND_COMPONENT)
-            if not lc_param:
-                continue
-
-            target_type_id = lc_param.AsElementId()
-            if target_type_id == DB.ElementId.InvalidElementId:
-                continue
-
-            target_type = doc.GetElement(target_type_id)
-            if not target_type:
-                continue
-
-            instances = get_instances(target_type)
-
-            for param in anno.Parameters:
-                if param.IsReadOnly:
-                    continue
-                p_name = param.Definition.Name
-
-                # Rule: STRUCTURE Template Parsing
-                if p_name == "STRUCTURE":
-                    anno_type = doc.GetElement(anno.GetTypeId())
-                    if anno_type:
-                        template_param = anno_type.LookupParameter("STRUCTURE TEMPLATE")
-                        if template_param and template_param.AsString():
-                            struct = (
-                                target_type.GetCompoundStructure()
-                                if hasattr(target_type, "GetCompoundStructure")
-                                else None
-                            )
-                            if struct:
-                                param.Set(
-                                    format_structure_template(
-                                        struct, template_param.AsString(), doc
-                                    )
-                                )
-                            else:
-                                if param.StorageType == DB.StorageType.String:
-                                    param.Set("")
-                    continue
-
-                # Rule: COUNT
-                if p_name == "COUNT":
-                    if param.StorageType == DB.StorageType.Integer:
-                        param.Set(len(instances))
-                    elif param.StorageType == DB.StorageType.Double:
-                        param.Set(float(len(instances)))
-                    else:
-                        param.Set(str(len(instances)))
-                    continue
-
-                target_param = ""
-                sources = []
-                source_type_label = ""
-                target_is_type = False
-                is_handled = False
-
-                # Prefix Rules Check
-                if p_name.startswith("TYPE "):
-                    (
-                        target_param,
-                        sources,
-                        source_type_label,
-                        target_is_type,
-                        is_handled,
-                    ) = p_name[5:], [target_type], "TYPE", True, True
-                elif p_name.startswith("ITEM TYPE "):
-                    (
-                        target_param,
-                        sources,
-                        source_type_label,
-                        target_is_type,
-                        is_handled,
-                    ) = p_name[10:], instances, "ITEM TYPE", True, True
-                elif p_name.startswith("ITEM "):
-                    (
-                        target_param,
-                        sources,
-                        source_type_label,
-                        target_is_type,
-                        is_handled,
-                    ) = p_name[5:], instances, "ITEM", False, True
-                elif p_name.startswith("HOST TYPE "):
-                    sources = [h for h in (get_host(i) for i in instances) if h]
-                    target_param, source_type_label, target_is_type, is_handled = (
-                        p_name[10:],
-                        "HOST TYPE",
-                        True,
-                        True,
-                    )
-                elif p_name.startswith("HOST "):
-                    sources = [h for h in (get_host(i) for i in instances) if h]
-                    target_param, source_type_label, target_is_type, is_handled = (
-                        p_name[5:],
-                        "HOST",
-                        False,
-                        True,
-                    )
-
-                # Extract, Convert, and Set
-                if is_handled and target_param:
-                    vals = (
-                        get_source_values(
-                            sources, target_param, param.StorageType, target_is_type
-                        )
-                        if sources
-                        else []
-                    )
-                    if vals:
-                        if param.StorageType == DB.StorageType.String:
-                            param.Set(", ".join(sorted([str(v) for v in vals])))
-                        else:
-                            if len(vals) > 1:
-                                t_name = target_type.get_Parameter(
-                                    DB.BuiltInParameter.SYMBOL_NAME_PARAM
-                                )
-                                t_name_str = (
-                                    t_name.AsString()
-                                    if t_name
-                                    else getattr(target_type, "Name", "Unknown")
-                                )
-                                warnings.append(
-                                    "- [{}] {}: '{}' found {} numeric variations. First value applied.".format(
-                                        t_name_str,
-                                        source_type_label,
-                                        target_param,
-                                        len(vals),
-                                    )
-                                )
-                            param.Set(vals[0])
-                    else:
-                        # Blank out the value cleanly if the requested parameter is empty/doesn't exist
-                        if param.StorageType == DB.StorageType.String:
-                            param.Set("")
-
-            tagged_count += 1
+            if tag_annotation(anno, nearest_lc, warnings):
+                tagged_count += 1
 
     if warnings:
         unique_warns = []
