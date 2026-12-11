@@ -34,7 +34,7 @@ ROW_SPACING_MM = 1000.0
 COLUMNS_PER_LEGEND = 10
 ROWS_PER_LEGEND = 10
 WALL_LENGTH_MM = 900.0
-LEGEND_NAME = "Wall Types"
+LEGEND_NAME = "WALL TYPES"
 SHEET_NAME = "Wall Types"
 FIRST_SHEET_NUMBER = ""
 TEXT_NOTE_LABEL = "<Text note: type mark>"
@@ -210,6 +210,14 @@ def unique_name(name, taken):
 
 def page_name(base, page, page_count):
     return base if page_count == 1 else "{} {}".format(base, page + 1)
+
+
+def next_legend_numbers(base, taken_names, count):
+    """Consecutive numbers continuing on from the highest "<base> <n>" view name."""
+    pattern = re.compile(r"^{} (\d+)$".format(re.escape(base)))
+    used = [int(m.group(1)) for m in (pattern.match(n) for n in taken_names) if m]
+    start = max(used) + 1 if used else 1
+    return [str(start + i) for i in range(count)]
 
 
 def duplicate_legend(template, name, taken_names):
@@ -408,6 +416,9 @@ def layout_walls_in_legend():
     taken_view_names = set(
         v.Name for v in DB.FilteredElementCollector(doc).OfClass(DB.View)
     )
+    legend_suffixes = sheet_numbers or next_legend_numbers(
+        params["legend_name"], taken_view_names, len(pages)
+    )
     warnings = []
     placed = 0
 
@@ -418,7 +429,7 @@ def layout_walls_in_legend():
         for index, page in enumerate(pages):
             view = duplicate_legend(
                 template,
-                page_name(params["legend_name"], index, len(pages)),
+                "{} {}".format(params["legend_name"], legend_suffixes[index]),
                 taken_view_names,
             )
             placed += place_wall_types(
