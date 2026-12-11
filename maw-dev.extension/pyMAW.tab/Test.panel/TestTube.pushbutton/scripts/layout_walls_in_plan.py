@@ -22,6 +22,7 @@ logger = script.get_logger()
 COLUMN_SPACING_MM = 1000.0
 ROW_SPACING_MM = 1000.0
 COLUMNS_PER_ROW = 0
+DEFAULT_TAG_LABEL = "<Default wall tag>"
 WALL_LENGTH_MM = 900.0
 WALL_HEIGHT_MM = 2500.0
 LOCATION_LINE_FINISH_INTERIOR = 5
@@ -40,7 +41,22 @@ class WallTypeChoice(object):
         self.sort_key = (wall_type.Kind != DB.WallKind.Basic, str(wall_type.Kind), name)
 
 
-def ask_layout_parameters():
+def get_wall_tag_options(doc):
+    """Map "Family: Type" to the wall tag type ElementId; default maps to invalid."""
+    symbols = (
+        DB.FilteredElementCollector(doc)
+        .OfCategory(DB.BuiltInCategory.OST_WallTags)
+        .WhereElementIsElementType()
+        .ToElements()
+    )
+    options = {DEFAULT_TAG_LABEL: DB.ElementId.InvalidElementId}
+    for symbol in symbols:
+        label = "{}: {}".format(symbol.FamilyName, DB.Element.Name.__get__(symbol))
+        options[label] = symbol.Id
+    return options
+
+
+def ask_layout_parameters(doc):
     """Show the layout form seeded from the constants; return values or None."""
     components = [
         rpw_forms.Label("Column Spacing (mm):"),
@@ -49,6 +65,9 @@ def ask_layout_parameters():
         rpw_forms.TextBox("row_space", Text=str(ROW_SPACING_MM)),
         rpw_forms.Label("Columns per Row (0 = square grid):"),
         rpw_forms.TextBox("cols", Text=str(COLUMNS_PER_ROW)),
+        rpw_forms.Separator(),
+        rpw_forms.Label("Wall Tag:"),
+        rpw_forms.ComboBox("tag", get_wall_tag_options(doc), default=DEFAULT_TAG_LABEL),
         rpw_forms.Separator(),
         rpw_forms.Label("Wall Length (mm):"),
         rpw_forms.TextBox("wall_len", Text=str(WALL_LENGTH_MM)),
@@ -69,6 +88,7 @@ def ask_layout_parameters():
             "cols": int(form.values["cols"]),
             "wall_len": mm_to_ft(float(form.values["wall_len"])),
             "wall_height": mm_to_ft(float(form.values["wall_height"])),
+            "tag_type_id": form.values["tag"],
         }
     except ValueError:
         forms.alert("Please enter valid numeric values in the number fields.")
@@ -126,7 +146,7 @@ def layout_walls_in_plan():
         return
 
     # 3. Layout parameters
-    params = ask_layout_parameters()
+    params = ask_layout_parameters(doc)
 
     if not params:
         return
@@ -135,6 +155,7 @@ def layout_walls_in_plan():
     row_spacing_ft = params["row_space"]
     wall_len_ft = params["wall_len"]
     wall_height_ft = params["wall_height"]
+    tag_type_id = params["tag_type_id"]
     cols = params["cols"] or int(math.ceil(math.sqrt(len(wall_types))))
     offset_x_ft = (col_spacing_ft - wall_len_ft) / 2.0  # Center the wall in the column
 
@@ -184,7 +205,7 @@ def layout_walls_in_plan():
 
                 # Revit requires a reference to tag
                 wall_ref = DB.Reference(wall)
-                DB.IndependentTag.Create(
+                tag = DB.IndependentTag.Create(
                     doc,
                     view.Id,
                     wall_ref,
@@ -193,6 +214,8 @@ def layout_walls_in_plan():
                     DB.TagOrientation.Horizontal,
                     center_pt,
                 )
+                if tag_type_id != DB.ElementId.InvalidElementId:
+                    tag.ChangeTypeId(tag_type_id)
 
                 walls_created += 1
 
