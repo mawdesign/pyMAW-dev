@@ -34,7 +34,10 @@ def mm_to_ft(mm):
 class WallTypeChoice(object):
     def __init__(self, wall_type):
         self.wall_type = wall_type
-        self.name = DB.Element.Name.__get__(wall_type)
+        self.is_basic = wall_type.Kind == DB.WallKind.Basic
+        name = DB.Element.Name.__get__(wall_type)
+        self.name = name if self.is_basic else "{} [{}]".format(name, wall_type.Kind)
+        self.sort_key = (wall_type.Kind != DB.WallKind.Basic, str(wall_type.Kind), name)
 
 
 def ask_layout_parameters():
@@ -79,7 +82,9 @@ def pick_wall_types(doc):
         .WhereElementIsElementType()
         .ToElements()
     )
-    choices = sorted((WallTypeChoice(wt) for wt in wall_types), key=lambda c: c.name)
+    choices = sorted(
+        (WallTypeChoice(wt) for wt in wall_types), key=lambda c: c.sort_key
+    )
     options = [forms.TemplateListItem(c, name_attr="name") for c in choices]
     selected = forms.SelectFromList.show(
         options,
