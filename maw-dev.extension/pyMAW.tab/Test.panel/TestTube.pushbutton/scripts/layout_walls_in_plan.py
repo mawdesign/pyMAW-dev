@@ -51,7 +51,12 @@ def get_wall_tag_options(doc):
     )
     options = {DEFAULT_TAG_LABEL: DB.ElementId.InvalidElementId}
     for symbol in symbols:
-        label = "{}: {}".format(symbol.FamilyName, DB.Element.Name.__get__(symbol))
+        type_name = DB.Element.Name.__get__(symbol)
+        label = (
+            symbol.FamilyName
+            if type_name == symbol.FamilyName
+            else "{}: {}".format(symbol.FamilyName, type_name)
+        )
         options[label] = symbol.Id
     return options
 
