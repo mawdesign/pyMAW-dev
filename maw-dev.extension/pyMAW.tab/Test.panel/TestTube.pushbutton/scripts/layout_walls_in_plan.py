@@ -14,11 +14,14 @@ import math
 from pyrevit import script, forms
 from pyrevit import revit
 from pyrevit import DB
+from rpw.ui import forms as rpw_forms
 
 
 logger = script.get_logger()
 
-GRID_SPACING_MM = 1000.0
+COLUMN_SPACING_MM = 1000.0
+ROW_SPACING_MM = 1000.0
+COLUMNS_PER_ROW = 0
 WALL_LENGTH_MM = 900.0
 WALL_HEIGHT_MM = 2500.0
 LOCATION_LINE_FINISH_INTERIOR = 5
@@ -31,9 +34,42 @@ def mm_to_ft(mm):
 class WallTypeChoice(object):
     def __init__(self, wall_type):
         self.wall_type = wall_type
-        self.is_basic = wall_type.Kind == DB.WallKind.Basic
-        name = DB.Element.Name.__get__(wall_type)
-        self.name = name if self.is_basic else "{} [{}]".format(name, wall_type.Kind)
+        self.name = DB.Element.Name.__get__(wall_type)
+
+
+def ask_layout_parameters():
+    """Show the layout form seeded from the constants; return values or None."""
+    components = [
+        rpw_forms.Label("Column Spacing (mm):"),
+        rpw_forms.TextBox("col_space", Text=str(COLUMN_SPACING_MM)),
+        rpw_forms.Label("Row Spacing (mm):"),
+        rpw_forms.TextBox("row_space", Text=str(ROW_SPACING_MM)),
+        rpw_forms.Label("Columns per Row (0 = square grid):"),
+        rpw_forms.TextBox("cols", Text=str(COLUMNS_PER_ROW)),
+        rpw_forms.Separator(),
+        rpw_forms.Label("Wall Length (mm):"),
+        rpw_forms.TextBox("wall_len", Text=str(WALL_LENGTH_MM)),
+        rpw_forms.Label("Wall Height (mm):"),
+        rpw_forms.TextBox("wall_height", Text=str(WALL_HEIGHT_MM)),
+        rpw_forms.Button("Continue"),
+    ]
+    form = rpw_forms.FlexForm("Wall Layout Parameters", components)
+    form.show()
+
+    if not form.values:
+        return None
+
+    try:
+        return {
+            "col_space": mm_to_ft(float(form.values["col_space"])),
+            "row_space": mm_to_ft(float(form.values["row_space"])),
+            "cols": int(form.values["cols"]),
+            "wall_len": mm_to_ft(float(form.values["wall_len"])),
+            "wall_height": mm_to_ft(float(form.values["wall_height"])),
+        }
+    except ValueError:
+        forms.alert("Please enter valid numeric values in the number fields.")
+        return None
 
 
 def pick_wall_types(doc):
@@ -43,13 +79,8 @@ def pick_wall_types(doc):
         .WhereElementIsElementType()
         .ToElements()
     )
-    choices = sorted(
-        (WallTypeChoice(wt) for wt in wall_types),
-        key=lambda c: (not c.is_basic, c.name),
-    )
-    options = [
-        forms.TemplateListItem(c, checked=c.is_basic, name_attr="name") for c in choices
-    ]
+    choices = sorted((WallTypeChoice(wt) for wt in wall_types), key=lambda c: c.name)
+    options = [forms.TemplateListItem(c, name_attr="name") for c in choices]
     selected = forms.SelectFromList.show(
         options,
         title="Wall Types to Lay Out",
@@ -89,14 +120,18 @@ def layout_walls_in_plan():
     if not wall_types:
         return
 
-    # 3. Calculate Grid Dimensions
-    total_walls = len(wall_types)
-    cols = int(math.ceil(math.sqrt(total_walls)))
+    # 3. Layout parameters
+    params = ask_layout_parameters()
 
-    spacing_ft = mm_to_ft(GRID_SPACING_MM)
-    wall_len_ft = mm_to_ft(WALL_LENGTH_MM)
-    offset_x_ft = (spacing_ft - wall_len_ft) / 2.0  # Center the wall in the grid column
-    wall_height_ft = mm_to_ft(WALL_HEIGHT_MM)
+    if not params:
+        return
+
+    col_spacing_ft = params["col_space"]
+    row_spacing_ft = params["row_space"]
+    wall_len_ft = params["wall_len"]
+    wall_height_ft = params["wall_height"]
+    cols = params["cols"] or int(math.ceil(math.sqrt(len(wall_types))))
+    offset_x_ft = (col_spacing_ft - wall_len_ft) / 2.0  # Center the wall in the column
 
     walls_created = 0
 
@@ -107,10 +142,10 @@ def layout_walls_in_plan():
 
             # 4. Calculate coordinates
             # Grid origin is (0,0). Rows step down (-Y) to match reading order.
-            cell_y = -row * spacing_ft
+            cell_y = -row * row_spacing_ft
 
             # Start and End points (Drawing Left to Right)
-            pt1 = DB.XYZ(col * spacing_ft + offset_x_ft, cell_y - wt.Width / 2.0, 0)
+            pt1 = DB.XYZ(col * col_spacing_ft + offset_x_ft, cell_y - wt.Width / 2.0, 0)
             pt2 = DB.XYZ(pt1.X + wall_len_ft, cell_y - wt.Width / 2.0, 0)
 
             # Placed right to left to make exterior side down
@@ -137,8 +172,8 @@ def layout_walls_in_plan():
 
                 # 7. Place Tag in the center of the grid cell
                 center_pt = DB.XYZ(
-                    col * spacing_ft + (spacing_ft / 2.0),
-                    cell_y - (spacing_ft / 2.0),
+                    col * col_spacing_ft + (col_spacing_ft / 2.0),
+                    cell_y - (row_spacing_ft / 2.0),
                     0,
                 )
 
