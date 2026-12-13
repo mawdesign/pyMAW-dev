@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 Text To Pick Point
-Moves selected text notes to a user-picked location.
+Moves selected text elements (text notes and labels) to a user-picked location.
 """
 # # -------------- Standard Library Imports --------------
 # import os
@@ -26,13 +26,13 @@ def text_to_pick_point():
     # 1. Get the current user selection
     selection = revit.get_selection()
 
-    # 2. Filter the selection to only include Text Notes
-    text_notes = [el for el in selection if isinstance(el, DB.TextNote)]
+    # 2. Filter the selection to only include text elements (TextNote and other TextElement types)
+    text_notes = [el for el in selection if isinstance(el, DB.TextElement)]
 
-    # 3. Check if any text notes were selected
+    # 3. Check if any text elements were selected
     if not text_notes:
         forms.alert(
-            "Please select at least one Text Note before running this tool.",
+            "Please select at least one text element before running this tool.",
             title="Text To Pick Point",
             warn_icon=True,
         )
