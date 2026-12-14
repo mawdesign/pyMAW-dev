@@ -9,9 +9,7 @@ legends can be placed on new sheets.
 """
 
 # # -------------- Standard Library Imports --------------
-import os
 import re
-import sys
 import traceback
 
 # # ------------------ pyRevit Imports -------------------
@@ -21,11 +19,7 @@ from pyrevit import DB
 from rpw.ui import forms as rpw_forms
 
 # # ------------------- module imports -------------------
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-if SCRIPT_DIR not in sys.path:
-    sys.path.append(SCRIPT_DIR)
-
-import legend_tag  # noqa: E402
+import legend_tag_lib
 
 logger = script.get_logger()
 
@@ -234,7 +228,7 @@ def place_label(
 ):
     if annotation:
         anno = doc.Create.NewFamilyInstance(text_pt, annotation, view)
-        legend_tag.tag_annotation(anno, new_comp, warnings)
+        legend_tag_lib.tag_annotation(anno, new_comp, warnings)
         return
 
     type_mark_param = wall_type.get_Parameter(DB.BuiltInParameter.ALL_MODEL_TYPE_MARK)

@@ -1,0 +1,5 @@
+title: "Legend\nTag"
+tooltip: Populate selected Generic Annotations from the nearest selected Legend Component.
+author: "Michael Warwick\nMAW Design"
+min_revit_version: 2024
+context: doc-project

@@ -1,0 +1,5 @@
+title: "Legend\nComponents"
+tooltip: Place legend components for all types of a category in a grid.
+author: "Michael Warwick\nMAW Design"
+min_revit_version: 2024
+context: doc-project

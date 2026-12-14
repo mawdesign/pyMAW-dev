@@ -1,0 +1,5 @@
+title: "Wall\nLegends"
+tooltip: Lay out the selected wall types as legend components on duplicates of the active legend, tag them and optionally place them on new sheets.
+author: "Michael Warwick\nMAW Design"
+min_revit_version: 2024
+context: doc-project

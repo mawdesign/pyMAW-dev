@@ -1,0 +1,8 @@
+title: Legends
+tooltip: Lay out, tag and populate legends.
+author: "Michael Warwick\nMAW Design"
+min_revit_version: 2024
+layout:
+  - Wall Legends
+  - Legend Tag
+  - Legend Components
