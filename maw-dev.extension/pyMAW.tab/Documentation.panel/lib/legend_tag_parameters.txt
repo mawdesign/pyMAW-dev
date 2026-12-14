@@ -1,0 +1,18 @@
+# This is a Revit shared parameter file.
+# Do not edit manually.
+*META	VERSION	MINVERSION
+META	2	1
+*GROUP	ID	NAME
+GROUP	1	Legend Tag
+GROUP	2	Wall Properties
+*PARAM	GUID	NAME	DATATYPE	DATACATEGORY	GROUP	VISIBLE	DESCRIPTION	USERMODIFIABLE	HIDEWHENNOVALUE
+PARAM	3e861186-b229-4b51-8162-b40110d97daa	WALL_LEGEND_SETTINGS	TEXT		1	1	Wall legend tag tool settings stored as JSON. Managed by the tool.	0	0
+PARAM	be69c29f-2cc2-46b3-89eb-01411f623284	LEGEND_COMPONENT_ID	TEXT		1	1	Element Id of the Legend Component that the annotation is associated with. Managed by the tool. Do not edit.	1	1
+PARAM	5b5df8d2-55f3-41a9-8c72-246d6ec1bc8c	Acoustic Rated_WM	YESNO		2	1	Yes if the wall type has a specified acoustic performance rating. The rating values are held in the Acoustic Rating parameters.	1	0
+PARAM	878ef614-3eaa-4103-83b4-de08051507da	Acoustic Rating_WM	TEXT		2	1	Combined acoustic rating text, the Rw and STC values joined with a comma, e.g. Rw45, STC45. Set from the Construction Types workbook by the wall type import tool.	1	0
+PARAM	2f6289ff-5c04-4060-9c86-cd1e60b2d1f9	Acoustic Rating_Rw_WM	TEXT		2	1	Weighted sound reduction index (Rw, ISO 717) as text, e.g. Rw45. Set from the Rw column of the Construction Types workbook by the wall type import tool.	1	0
+PARAM	7782b0ea-235e-46e8-a819-b933885bc193	Acoustic Rating_STC_WM	TEXT		2	1	Sound Transmission Class (ASTM E413) as text, e.g. STC45. Set from the STC column of the Construction Types workbook by the wall type import tool.	1	0
+PARAM	96f29b9c-6566-42f3-9d5b-f85c387c5a03	Fire Rated_WM	YESNO		2	1	Yes if the wall type has a fire resistance rating (FRR). The rating itself, e.g. 60/60/60, is held in the Fire Rating type parameter.	1	0
+PARAM	4403fd3b-b22b-41a7-81fd-0a164ec2f3ab	Insulated_WM	YESNO		2	1	Yes if the wall type includes thermal insulation, such as insulation layers or insulated framing. The rated value is held in Thermal Rating_Insulation_WM.	1	0
+PARAM	c0234e37-76e1-4f86-b25b-a89783b9f4e6	Thermal Rating_Insulation_WM	TEXT		2	1	Thermal resistance of the wall's insulation as text, e.g. R2.6. Set from the Thermal column of the Construction Types workbook by the wall type import tool.	1	0
+PARAM	fd206352-e930-47cc-8141-65099dcec6be	Radiation Rating_WM	TEXT		2	1	Radiation shielding rating as text, e.g. lead equivalence such as Pb2. Set from the Rad column of the Construction Types workbook by the wall type import tool.	1	0
