@@ -431,10 +431,15 @@ def layout_walls_in_legend():
                 state["wall"] += 1
                 advance()
 
-            state = {"sheet": 1, "sheets": len(pages), "wall": 0, "walls": 0}
+            state = {
+                "sheet": 1,
+                "sheets": len(pages),
+                "wall": 0,
+                "walls": len(wall_types),
+            }
             set_progress_title(progress, state)
             for index, page in enumerate(pages):
-                state.update(sheet=index + 1, wall=0, walls=len(page))
+                state.update(sheet=index + 1)
                 view = duplicate_legend(
                     template,
                     "{} {}".format(params["legend_name"], legend_suffixes[index]),
