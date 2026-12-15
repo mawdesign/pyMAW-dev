@@ -30,8 +30,9 @@ the JSON; Save refuses invalid settings.
 
 GENERAL KEYS
 ------------
-template_name              Name of the template legend to use, or null to ask
-                           when several templates exist.
+template_name              The template legend used last. Set automatically: with
+                           several templates the tool always asks and lists this
+                           one first. No need to edit it.
 legend_name                Base name for generated legends, e.g. "WALL TYPES".
                            A sheet number or counter is appended.
 sheet_name                 Name given to generated sheets.

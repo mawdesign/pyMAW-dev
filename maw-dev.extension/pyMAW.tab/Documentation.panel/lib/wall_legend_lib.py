@@ -179,27 +179,33 @@ def find_template_legends(doc):
 
 
 def choose_template(doc, settings):
-    """The template legend to use, asking only if several exist and none is saved."""
+    """The template legend to use; with several, ask every time, last used first."""
     templates = find_template_legends(doc)
     if not templates:
         forms.alert(
             "No legend found with a name starting '{}'.".format(TEMPLATE_PREFIX),
             exitscript=True,
         )
-    saved = [t for t in templates if t.Name == settings.get("template_name")]
-    if saved:
-        return saved[0]
     if len(templates) == 1:
         return templates[0]
-    by_name = dict((t.Name, t) for t in templates)
+    last_used = settings.get("template_name")
+    by_label = {}
+    for template in templates:
+        label = template.Name
+        if label == last_used:
+            label = "{}  (last used)".format(label)
+        by_label[label] = template
+    labels = sorted(by_label, key=lambda l: (not l.endswith("(last used)"), l.lower()))
     selected = forms.SelectFromList.show(
-        sorted(by_name), title="Select template legend", button_name="Use template"
+        labels, title="Select template legend", button_name="Use template"
     )
     if not selected:
         script.exit()
-    settings["template_name"] = selected
-    save_settings(settings)
-    return by_name[selected]
+    template = by_label[selected]
+    if template.Name != last_used:
+        settings["template_name"] = template.Name
+        save_settings(settings)
+    return template
 
 
 def collect_in_view(doc, view, category):
