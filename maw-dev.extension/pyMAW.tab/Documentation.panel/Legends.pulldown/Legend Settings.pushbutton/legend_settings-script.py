@@ -4,6 +4,7 @@
 # # -------------- Standard Library Imports --------------
 import json
 import os
+import re
 
 # # ------------------ .NET Imports ----------------------
 import clr
@@ -51,7 +52,11 @@ dimension_layers           true / false. Dimension every layer boundary, the cor
 dimension_core             and the overall thickness. Remembers the form's tick
 dimension_overall          boxes. Rows stack outward in that order.
 dimension_offset_mm        Distance (sheet mm) from the component to the first
-dimension_spacing_mm       dimension row, and between rows.
+dimension_spacing_mm       dimension row, and between rows. Plan rows are on the
+                           left of the component, section rows above it.
+insulation_inset_mm        Batting is drawn this much narrower than its layer so
+                           it does not cover the layer boundary lines.
+insulation_min_width_mm    Layers narrower than this get no batting.
 place_studs                true / false. Remembers the last "Place studs" tick box.
 section_stud_base_offset_mm
                            Extra distance, in mm, a stud sits above the base of
@@ -131,15 +136,51 @@ class SettingsWindow(forms.WPFWindow):
         self.status.Text = message
         self.status.Foreground = Brushes.Firebrick if error else Brushes.DarkGreen
 
+    def select_line(self, line):
+        """Select and scroll to a zero-based editor line."""
+        self.tabs.SelectedIndex = 0
+        line = max(0, min(line, self.editor.LineCount - 1))
+        start = self.editor.GetCharacterIndexFromLineIndex(line)
+        self.editor.Focus()
+        self.editor.Select(start, self.editor.GetLineLength(line))
+        self.editor.ScrollToLine(line)
+
+    def error_line(self, error):
+        """Zero-based line of a JSON error, from its message."""
+        message = str(error)
+        found = re.search(r"line (\d+)", message)
+        if found:
+            return int(found.group(1)) - 1
+        found = re.search(r"char (\d+)", message)
+        if found:
+            return self.editor.GetLineIndexFromCharacterIndex(int(found.group(1)))
+        return 0
+
+    def key_line(self, key):
+        """Zero-based line holding a quoted JSON key, or None."""
+        index = self.editor.Text.find(json.dumps(key))
+        if index < 0:
+            return None
+        return self.editor.GetLineIndexFromCharacterIndex(index)
+
     def parse(self):
         try:
             settings = json.loads(self.editor.Text)
         except ValueError as error:
-            self.show_status("Invalid JSON: {}".format(error), True)
+            line = self.error_line(error)
+            self.show_status(
+                "Invalid JSON near line {} (selected; the cause may be on the line "
+                "above, e.g. a missing comma): {}".format(line + 1, error),
+                True,
+            )
+            self.select_line(line)
             return None
         problems = lib.validate_settings(settings)
         if problems:
-            self.show_status("\n".join(problems), True)
+            self.show_status("\n".join(message for message, _ in problems), True)
+            line = self.key_line(problems[0][1]) if problems[0][1] else None
+            if line is not None:
+                self.select_line(line)
             return None
         return settings
 

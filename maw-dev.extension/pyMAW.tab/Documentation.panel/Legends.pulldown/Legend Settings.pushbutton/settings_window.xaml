@@ -7,7 +7,7 @@
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
-        <TabControl Grid.Row="0">
+        <TabControl x:Name="tabs" Grid.Row="0">
             <TabItem Header="Settings">
                 <Grid Margin="6">
                     <Grid.RowDefinitions>

@@ -54,6 +54,8 @@ def default_settings():
         "title_block_type": None,
         "viewport_type": None,
         "snap_line": "DI__Generic_Line_WM : Invisible",
+        "insulation_inset_mm": 5.0,
+        "insulation_min_width_mm": 10.0,
         "dimension_layers": False,
         "dimension_core": False,
         "dimension_overall": False,
@@ -91,36 +93,44 @@ def load_settings():
 
 
 def validate_settings(settings):
-    """Return a list of problems found in a settings object (empty when valid)."""
+    """Return (message, key) problems found in a settings object (empty when valid).
+
+    The key is the JSON key the problem is about, or None.
+    """
     if not isinstance(settings, dict):
-        return ["The settings must be a JSON object {...}."]
+        return [("The settings must be a JSON object {...}.", None)]
     problems = []
     snap_line = settings.get("snap_line")
     if snap_line and ":" not in snap_line:
-        problems.append('snap_line must be "Family : Type".')
+        problems.append(('snap_line must be "Family : Type".', "snap_line"))
     entries = settings.get("layer_elements", {})
     if not isinstance(entries, dict):
-        return ["layer_elements must be an object {...}."]
+        return [("layer_elements must be an object {...}.", "layer_elements")]
     for name, entry in entries.items():
         if not isinstance(entry, dict):
-            problems.append("'{}': the entry must be an object.".format(name))
+            problems.append(("'{}': the entry must be an object.".format(name), name))
             continue
         unknown = sorted(set(entry) - set(["insulation", "stud"]))
         if unknown:
-            problems.append("'{}': unknown key(s) {}.".format(name, ", ".join(unknown)))
+            problems.append(
+                ("'{}': unknown key(s) {}.".format(name, ", ".join(unknown)), name)
+            )
         if "insulation" in entry and not isinstance(entry["insulation"], basestring):
-            problems.append("'{}': insulation must be text.".format(name))
+            problems.append(("'{}': insulation must be text.".format(name), name))
         stud = entry.get("stud")
         if "stud" in entry:
             if not isinstance(stud, dict) or not (
                 stud.get("family") and stud.get("type")
             ):
                 problems.append(
-                    '\'{}\': stud needs both "family" and "type".'.format(name)
+                    ('\'{}\': stud needs both "family" and "type".'.format(name), name)
                 )
             elif "{depth}" not in stud["type"]:
                 problems.append(
-                    "'{}': the stud type should contain {{depth}}.".format(name)
+                    (
+                        "'{}': the stud type should contain {{depth}}.".format(name),
+                        name,
+                    )
                 )
     return problems
 
@@ -403,8 +413,15 @@ def batting_line(kind, bbox, offset, width):
     return DB.Line.CreateBound(DB.XYZ(x, bbox.Min.Y, 0), DB.XYZ(x, bbox.Max.Y, 0))
 
 
-def draw_insulation(doc, view, component, kind, bbox, layers, reference, warnings):
-    """Copy the reference batting over each insulation layer; returns the number drawn."""
+def draw_insulation(
+    doc, kind, bbox, layers, reference, settings, warnings, batting_ids
+):
+    """Copy the reference batting over each insulation layer; returns the number drawn.
+
+    The batting is made `insulation_inset_mm` narrower than its layer so it does not
+    cover the layer boundary lines, and layers narrower than
+    `insulation_min_width_mm` are skipped.
+    """
     insulated = [layer for layer in layers if layer[2].get("insulation")]
     if not insulated:
         return 0
@@ -412,7 +429,11 @@ def draw_insulation(doc, view, component, kind, bbox, layers, reference, warning
         warnings.append("The template has no insulation batting line to copy.")
         return 0
     drawn = 0
+    minimum = mm_to_ft(settings["insulation_min_width_mm"])
+    inset = mm_to_ft(settings["insulation_inset_mm"])
     for offset, width, entry in insulated:
+        if width < minimum:
+            continue
         if entry["insulation"] != BATTING_MARKER:
             warnings.append(
                 "Insulation '{}' is not supported yet; only {} is.".format(
@@ -425,7 +446,8 @@ def draw_insulation(doc, view, component, kind, bbox, layers, reference, warning
         batting.GeometryCurve = batting_line(kind, bbox, offset, width)
         width_parameter = batting.get_Parameter(DB.BuiltInParameter.INSULATION_WIDTH)
         if width_parameter and not width_parameter.IsReadOnly:
-            width_parameter.Set(width)
+            width_parameter.Set(width - inset)
+        batting_ids.append(batting.Id)
         drawn += 1
     return drawn
 
@@ -647,7 +669,7 @@ def create_dimensions(doc, view, kind, bbox, rows, lines, settings, warnings):
             * scale
         )
         if kind == "plan":
-            x = bbox.Max.X + distance
+            x = bbox.Min.X - distance
             line = DB.Line.CreateBound(
                 DB.XYZ(x, bbox.Max.Y - row[0], 0), DB.XYZ(x, bbox.Max.Y - row[-1], 0)
             )
@@ -697,6 +719,7 @@ def fill_page(
     placed = 0
     insulation_drawn = 0
     stud_ids = []
+    batting_ids = []
     pending = []
     stud_cache = {}
     link_failed = False
@@ -724,7 +747,14 @@ def fill_page(
                     )
             if layers:
                 insulation_drawn += draw_insulation(
-                    doc, view, component, slot.kind, bbox, layers, reference, warnings
+                    doc,
+                    slot.kind,
+                    bbox,
+                    layers,
+                    reference,
+                    settings,
+                    warnings,
+                    batting_ids,
                 )
                 place_studs(
                     doc,
@@ -755,9 +785,20 @@ def fill_page(
         step()
     if reference is not None:
         doc.Delete(reference.Id)
-    if stud_ids:
+    if batting_ids or stud_ids:
         doc.Regenerate()
-        DB.DetailElementOrderUtils.BringToFront(doc, view, List[DB.ElementId](stud_ids))
+        try:
+            if batting_ids:
+                DB.DetailElementOrderUtils.SendToBack(
+                    doc, view, List[DB.ElementId](batting_ids)
+                )
+            doc.Regenerate()
+            if stud_ids:
+                DB.DetailElementOrderUtils.BringToFront(
+                    doc, view, List[DB.ElementId](stud_ids)
+                )
+        except Exception as error:
+            warnings.append("Draw order could not be changed: {}".format(error))
     dimensions = 0
     if pending:
         doc.Regenerate()

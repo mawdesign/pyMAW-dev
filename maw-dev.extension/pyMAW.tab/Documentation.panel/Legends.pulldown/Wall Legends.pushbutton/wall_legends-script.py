@@ -315,6 +315,15 @@ def create_sheet_with_view(doc, view, number, name, params):
     return sheet
 
 
+def set_progress_title(progress, state):
+    text = "Sheet {sheet} of {sheets}, wall {wall} of {walls}".format(**state)
+    try:
+        progress.Title = text
+        progress.title = text
+    except Exception:
+        pass
+
+
 def report(
     legend_count,
     placed,
@@ -416,8 +425,16 @@ def layout_walls_in_legend():
             def advance():
                 progress_steps[0] += 1
                 progress.update_progress(progress_steps[0], total_steps)
+                set_progress_title(progress, state)
 
+            def wall_done():
+                state["wall"] += 1
+                advance()
+
+            state = {"sheet": 1, "sheets": len(pages), "wall": 0, "walls": 0}
+            set_progress_title(progress, state)
             for index, page in enumerate(pages):
+                state.update(sheet=index + 1, wall=0, walls=len(page))
                 view = duplicate_legend(
                     template,
                     "{} {}".format(params["legend_name"], legend_suffixes[index]),
@@ -433,7 +450,7 @@ def layout_walls_in_legend():
                         settings,
                         layer_elements,
                         materials_seen,
-                        advance,
+                        wall_done,
                     )
                 )
                 placed += page_placed
