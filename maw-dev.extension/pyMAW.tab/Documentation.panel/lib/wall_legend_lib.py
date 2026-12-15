@@ -77,6 +77,38 @@ def load_settings():
     return settings
 
 
+def validate_settings(settings):
+    """Return a list of problems found in a settings object (empty when valid)."""
+    if not isinstance(settings, dict):
+        return ["The settings must be a JSON object {...}."]
+    problems = []
+    entries = settings.get("layer_elements", {})
+    if not isinstance(entries, dict):
+        return ["layer_elements must be an object {...}."]
+    for name, entry in entries.items():
+        if not isinstance(entry, dict):
+            problems.append("'{}': the entry must be an object.".format(name))
+            continue
+        unknown = sorted(set(entry) - set(["insulation", "stud"]))
+        if unknown:
+            problems.append("'{}': unknown key(s) {}.".format(name, ", ".join(unknown)))
+        if "insulation" in entry and not isinstance(entry["insulation"], basestring):
+            problems.append("'{}': insulation must be text.".format(name))
+        stud = entry.get("stud")
+        if "stud" in entry:
+            if not isinstance(stud, dict) or not (
+                stud.get("family") and stud.get("type")
+            ):
+                problems.append(
+                    '\'{}\': stud needs both "family" and "type".'.format(name)
+                )
+            elif "{depth}" not in stud["type"]:
+                problems.append(
+                    "'{}': the stud type should contain {{depth}}.".format(name)
+                )
+    return problems
+
+
 def save_settings(settings):
     parameter = find_parameter(
         revit.doc.ProjectInformation, SETTINGS_PARAM, SETTINGS_GUID

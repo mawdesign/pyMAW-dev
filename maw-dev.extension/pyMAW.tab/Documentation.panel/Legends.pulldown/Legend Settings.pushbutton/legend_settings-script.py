@@ -1,0 +1,195 @@
+# -*- coding: utf-8 -*-
+"""Edit the wall legend settings JSON stored in Project Information."""
+
+# # -------------- Standard Library Imports --------------
+import json
+import os
+
+# # ------------------ .NET Imports ----------------------
+from System.Windows.Media import Brushes
+
+# # ------------------ pyRevit Imports -------------------
+from pyrevit import revit, DB, forms, script
+
+# # ------------------- module imports -------------------
+import wall_legend_lib as lib
+
+HELP_TEXT = """\
+WALL LEGEND SETTINGS - REFERENCE
+================================
+
+The settings are one JSON object saved in the Project Information parameter
+WALL_LEGEND_SETTINGS. Text keys and values use "double quotes", entries are
+separated by commas, and there is no comma after the last entry. Format checks
+the JSON; Save refuses invalid settings.
+
+GENERAL KEYS
+------------
+template_name              Name of the template legend to use, or null to ask
+                           when several templates exist.
+legend_name                Base name for generated legends, e.g. "WALL TYPES".
+                           A sheet number or counter is appended.
+sheet_name                 Name given to generated sheets.
+first_sheet_number         Number of the first generated sheet, e.g. "A1.01".
+                           Empty "" means no sheets are created.
+viewport_box_margin_mm     Gap between the legend's viewport box and its
+                           content. Measured as 7.3 in your template.
+draw_insulation            true / false. Remembers the last "Draw insulation
+                           batting" tick box.
+sheet_origin_x_mm          Sheet position of the legend's bottom-left corner,
+sheet_origin_y_mm          in mm. Remembers the last form values.
+section_stud_base_offset_mm
+                           Extra distance, in mm, a stud sits above the base of
+                           a section legend component. Default 0.
+
+LAYER ELEMENTS
+--------------
+"layer_elements" maps a wall layer's material name to what is drawn over
+that layer. The key must match the material name exactly (capitals ignored).
+Check the "Project materials" tab for the names in this project. A material
+may have insulation, a stud, or both:
+
+  "layer_elements": {
+    "Wood_Timber Framing_Untreated_Insulated": {
+      "insulation": "<Insulation Batting Lines>",
+      "stud": {"family": "DI_Framing_Timber_WM", "type": "{depth} x 45"}
+    },
+    "Metal_Steel_Galvanised_Studs": {
+      "stud": {"family": "DI_Wall_Stud_C_section_WM", "type": "{depth}mm"}
+    }
+  }
+
+insulation
+    "<Insulation Batting Lines>" draws batting (the insulation line kind)
+    across the layer's width. Typed exactly like that, including the angle
+    brackets. Needs one reference batting line in the template legend, which
+    is deleted from the generated legends. Do not map "Rigid Insulation"
+    materials: they should not get batting.
+    Later: "Family : Type" will draw a line-based detail family.
+
+stud   (not drawn yet: stage C)
+    A detail item placed in each framing layer, over the insulation.
+    family   Detail Item family name.
+    type     Type name pattern. {depth} is replaced by the layer thickness in
+             mm, then the closest type is chosen (ties go to the smaller). A
+             warning is raised if the nearest type is more than 5 mm out.
+             Timber: "{depth} x 45" (types 90 x 25, 90 x 45, 140 x 45)
+             Steel / acoustic: "{depth}mm" (types 64mm, 76mm)
+    In plan the stud is rotated 90 degrees clockwise and centred in the layer;
+    in section it sits at the base of the component.
+
+Suggested stud families
+    Metal_Steel_Galvanised_Acoustic Studs_Insulated -> DI_Wall_Stud_Acoustic_WM
+    Metal_Steel_Galvanised_Studs (and _Insulated)    -> DI_Wall_Stud_C_section_WM
+    Wood_Timber Framing_Untreated (and _Insulated)   -> DI_Framing_Timber_WM
+
+If layer_elements is empty, nothing is drawn, whatever the tick boxes say.
+"""
+
+ENTRY_TEMPLATES = {
+    "insulation": {"insulation": lib.BATTING_MARKER},
+    "stud": {"stud": {"family": "DI_Framing_Timber_WM", "type": "{depth} x 45"}},
+}
+
+
+def material_names(doc):
+    return sorted(
+        material.Name
+        for material in DB.FilteredElementCollector(doc).OfClass(DB.Material)
+    )
+
+
+def format_json(settings):
+    return json.dumps(settings, indent=2, sort_keys=True)
+
+
+class SettingsWindow(forms.WPFWindow):
+    def __init__(self, xaml_path, settings, names):
+        forms.WPFWindow.__init__(self, xaml_path)
+        self.saved = False
+        self.settings = settings
+        self.editor.Text = format_json(settings)
+        self.help.Text = HELP_TEXT
+        self.materials.Text = "\n".join(names) or "(no materials in this project)"
+
+    def show_status(self, message, error=False):
+        self.status.Text = message
+        self.status.Foreground = Brushes.Firebrick if error else Brushes.DarkGreen
+
+    def parse(self):
+        try:
+            settings = json.loads(self.editor.Text)
+        except ValueError as error:
+            self.show_status("Invalid JSON: {}".format(error), True)
+            return None
+        problems = lib.validate_settings(settings)
+        if problems:
+            self.show_status("\n".join(problems), True)
+            return None
+        return settings
+
+    def format_click(self, sender, args):
+        settings = self.parse()
+        if settings is not None:
+            self.editor.Text = format_json(settings)
+            self.show_status("JSON is valid.")
+
+    def add_entry(self, kind):
+        settings = self.parse()
+        if settings is None:
+            return
+        entries = settings.setdefault("layer_elements", {})
+        name = "New material name"
+        while name in entries:
+            name += " (2)"
+        entries[name] = ENTRY_TEMPLATES[kind]
+        self.editor.Text = format_json(settings)
+        self.show_status(
+            "Added '{}'. Rename it to a material from the Project materials "
+            "tab.".format(name)
+        )
+
+    def add_insulation_click(self, sender, args):
+        self.add_entry("insulation")
+
+    def add_stud_click(self, sender, args):
+        self.add_entry("stud")
+
+    def reset_click(self, sender, args):
+        if forms.alert(
+            "Replace the text with the default settings? Nothing is saved until "
+            "you press Save.",
+            yes=True,
+            no=True,
+        ):
+            self.editor.Text = format_json(lib.default_settings())
+
+    def save_click(self, sender, args):
+        settings = self.parse()
+        if settings is None:
+            return
+        self.settings = settings
+        self.saved = True
+        self.Close()
+
+    def cancel_click(self, sender, args):
+        self.Close()
+
+
+def edit_legend_settings():
+    doc = revit.doc
+    lib.ensure_wall_legend_parameters()
+    xaml_path = os.path.join(os.path.dirname(__file__), "settings_window.xaml")
+    window = SettingsWindow(xaml_path, lib.load_settings(), material_names(doc))
+    window.show_dialog()
+    if window.saved and lib.save_settings(window.settings):
+        forms.toast("Wall legend settings saved.", title="Legend Settings")
+
+
+if __name__ == "__main__":
+    try:
+        edit_legend_settings()
+    except Exception:
+        import traceback
+
+        script.get_output().print_md("```\n{}\n```".format(traceback.format_exc()))

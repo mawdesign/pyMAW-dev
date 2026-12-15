@@ -5,4 +5,5 @@ min_revit_version: 2024
 layout:
   - Wall Legends
   - Legend Tag
+  - Legend Settings
   - Legend Components

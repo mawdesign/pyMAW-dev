@@ -1,0 +1,5 @@
+title: "Legend\nSettings"
+tooltip: Edit the wall legend settings JSON stored in Project Information, with a help reference and the project's material names.
+author: "Michael Warwick\nMAW Design"
+min_revit_version: 2024
+context: doc-project
