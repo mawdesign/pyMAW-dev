@@ -179,7 +179,7 @@ def find_template_legends(doc):
 
 
 def choose_template(doc, settings):
-    """The template legend to use; with several, ask every time, last used first."""
+    """The template legend to use; with several, ask every time, defaulting to the last."""
     templates = find_template_legends(doc)
     if not templates:
         forms.alert(
@@ -189,21 +189,17 @@ def choose_template(doc, settings):
     if len(templates) == 1:
         return templates[0]
     last_used = settings.get("template_name")
-    by_label = {}
-    for template in templates:
-        label = template.Name
-        if label == last_used:
-            label = "{}  (last used)".format(label)
-        by_label[label] = template
-    labels = sorted(
-        by_label, key=lambda name: (not name.endswith("(last used)"), name.lower())
-    )
-    selected = forms.SelectFromList.show(
-        labels, title="Select template legend", button_name="Use template"
+    by_name = dict((template.Name, template) for template in templates)
+    names = sorted(by_name, key=lambda name: name.lower())
+    selected = forms.ask_for_one_item(
+        names,
+        default=last_used if last_used in by_name else names[0],
+        prompt="Select the template legend to use:",
+        title="Wall Legends: Template",
     )
     if not selected:
         script.exit()
-    template = by_label[selected]
+    template = by_name[selected]
     if template.Name != last_used:
         settings["template_name"] = template.Name
         save_settings(settings)
