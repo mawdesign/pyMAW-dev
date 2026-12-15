@@ -1,5 +1,5 @@
 title: "Legend\nTag"
-tooltip: Populate selected Generic Annotations from the nearest selected Legend Component.
+tooltip: Populate selected Generic Annotations from the Legend Component each is linked to, or the nearest selected one.
 author: "Michael Warwick\nMAW Design"
 min_revit_version: 2024
 context: doc-project

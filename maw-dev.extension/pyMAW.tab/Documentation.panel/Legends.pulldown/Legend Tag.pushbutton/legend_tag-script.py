@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Tags Generic Annotations with data from nearby Legend Components.
+"""Tags Generic Annotations with data from Legend Components.
 
-Select Generic Annotations and Legend Components. Each annotation is matched to
-the nearest Legend Component and populated by legend_tag_lib.tag_annotation.
+Select Generic Annotations, and optionally Legend Components. Each annotation is
+populated from the Legend Component its LEGEND_COMPONENT_ID parameter points to.
+An annotation with no valid link uses the nearest selected Legend Component and
+has the link written for next time.
 """
 
 # # -------------- Standard Library Imports --------------
@@ -15,7 +17,14 @@ from pyrevit import revit, DB, forms
 from Autodesk.Revit.UI.Selection import ISelectionFilter
 
 # # ------------------- module imports -------------------
-from legend_tag_lib import get_location, tag_annotation
+from legend_tag_lib import (
+    ensure_component_id_parameter,
+    get_id_value,
+    get_linked_component,
+    get_location,
+    set_component_link,
+    tag_annotation,
+)
 
 
 class LegendAndAnnoFilter(ISelectionFilter):
@@ -24,7 +33,7 @@ class LegendAndAnnoFilter(ISelectionFilter):
     def AllowElement(self, el):
         if not el.Category:
             return False
-        cat_id = el.Category.Id.IntegerValue
+        cat_id = get_id_value(el.Category.Id)
         return cat_id in [
             int(DB.BuiltInCategory.OST_LegendComponents),
             int(DB.BuiltInCategory.OST_GenericAnnotation),
@@ -34,76 +43,93 @@ class LegendAndAnnoFilter(ISelectionFilter):
         return False
 
 
+def parse_selection(elements):
+    l_comps, a_comps = [], []
+    for el in elements:
+        if not el.Category:
+            continue
+        cat_id = get_id_value(el.Category.Id)
+        if cat_id == int(DB.BuiltInCategory.OST_LegendComponents):
+            l_comps.append(el)
+        elif cat_id == int(DB.BuiltInCategory.OST_GenericAnnotation):
+            a_comps.append(el)
+    return l_comps, a_comps
+
+
+def find_nearest(annotation, components):
+    anno_loc = get_location(annotation)
+    if not anno_loc:
+        return None
+    nearest, min_dist = None, float("inf")
+    for component in components:
+        location = get_location(component)
+        if location and anno_loc.DistanceTo(location) < min_dist:
+            nearest, min_dist = component, anno_loc.DistanceTo(location)
+    return nearest
+
+
 def main():
-    selection = revit.get_selection().elements
+    legend_comps, annos = parse_selection(revit.get_selection().elements)
 
-    legend_comps = []
-    annos = []
-
-    def parse_selection(elements):
-        l_comps, a_comps = [], []
-        for el in elements:
-            if not el.Category:
-                continue
-            cat_id = el.Category.Id.IntegerValue
-            if cat_id == int(DB.BuiltInCategory.OST_LegendComponents):
-                l_comps.append(el)
-            elif cat_id == int(DB.BuiltInCategory.OST_GenericAnnotation):
-                a_comps.append(el)
-        return l_comps, a_comps
-
-    legend_comps, annos = parse_selection(selection)
-
-    if not legend_comps or not annos:
+    if not annos:
         try:
             sel_refs = revit.pick_rectangle(
-                message="Drag a box to select Legend Components and Generic Annotations",
+                message="Drag a box to select Generic Annotations "
+                "(and Legend Components for any unlinked ones)",
                 pick_filter=LegendAndAnnoFilter(),
             )
             legend_comps, annos = parse_selection(sel_refs)
         except Exception:
             sys.exit()  # User canceled pick operation
 
-    if not legend_comps or not annos:
+    if not annos:
         forms.alert(
-            "You must select at least one Legend Component AND at least one Generic Annotation.",
+            "You must select at least one Generic Annotation.",
             exitscript=True,
         )
 
+    ensure_component_id_parameter()
+
     tagged_count = 0
+    unlinked_count = 0
+    unwritable_count = 0
     warnings = []
 
     with revit.Transaction("Tag Legend Components"):
         for anno in annos:
-            anno_loc = get_location(anno)
-            if not anno_loc:
+            component = get_linked_component(anno) or find_nearest(anno, legend_comps)
+            if not component:
+                unlinked_count += 1
                 continue
 
-            nearest_lc = None
-            min_dist = float("inf")
-            for lc in legend_comps:
-                lc_loc = get_location(lc)
-                if not lc_loc:
-                    continue
-                dist = anno_loc.DistanceTo(lc_loc)
-                if dist < min_dist:
-                    min_dist = dist
-                    nearest_lc = lc
-
-            if not nearest_lc:
-                continue
-
-            if tag_annotation(anno, nearest_lc, warnings):
+            if tag_annotation(anno, component, warnings):
                 tagged_count += 1
+                if not set_component_link(anno, component):
+                    unwritable_count += 1
 
+    messages = []
+    if unlinked_count:
+        messages.append(
+            "{} annotations have no link and no Legend Component was selected.".format(
+                unlinked_count
+            )
+        )
+    if unwritable_count:
+        messages.append(
+            "The LEGEND_COMPONENT_ID parameter could not be written on {} "
+            "annotations.".format(unwritable_count)
+        )
     if warnings:
-        unique_warns = []
-        for w in warnings:
-            if w not in unique_warns:
-                unique_warns.append(w)
+        messages.append(
+            "WARNINGS (Mismatched Numeric Values):\n{}".format(
+                "\n".join(sorted(set(warnings)))
+            )
+        )
+
+    if messages:
         forms.alert(
-            "Processed {} annotations.\n\nWARNINGS (Mismatched Numeric Values):\n{}".format(
-                tagged_count, "\n".join(unique_warns)
+            "Processed {} annotations.\n\n{}".format(
+                tagged_count, "\n\n".join(messages)
             )
         )
     else:

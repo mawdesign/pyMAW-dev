@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """Layout Walls In Legend.
 
-Uses the active legend (which must hold one legend component) as a template.
-The selected wall types are laid out in a grid on duplicates of it, starting a
-new legend whenever the rows x columns limit is reached. Each wall type gets a
-generic annotation populated by legend_tag, or a type mark text note, and the
-legends can be placed on new sheets.
+Duplicates a template legend (a legend named "_TEMPLATE WALL LEGEND ...") once per
+page of selected wall types. Each template slot, a Legend Component with its paired
+Generic Annotation, is retyped to a wall type and tagged by legend_tag_lib. Unused
+slots are removed, and the legends can be placed on new sheets with their origin
+at a fixed point.
 """
 
 # # -------------- Standard Library Imports --------------
@@ -19,24 +19,14 @@ from pyrevit import DB
 from rpw.ui import forms as rpw_forms
 
 # # ------------------- module imports -------------------
-import legend_tag_lib
+import wall_legend_lib as lib
 
 logger = script.get_logger()
 
-COLUMN_SPACING_MM = 1000.0
-ROW_SPACING_MM = 1000.0
-COLUMNS_PER_LEGEND = 10
-ROWS_PER_LEGEND = 10
-WALL_LENGTH_MM = 900.0
 LEGEND_NAME = "WALL TYPES"
 SHEET_NAME = "Wall Types"
 FIRST_SHEET_NUMBER = ""
-TEXT_NOTE_LABEL = "<Text note: type mark>"
 NO_TITLE_BLOCK_LABEL = "<No title block>"
-
-
-def mm_to_ft(mm):
-    return mm / 304.8
 
 
 class WallTypeChoice(object):
@@ -77,15 +67,15 @@ def symbol_label(symbol):
     return "{}: {}".format(symbol.FamilyName, type_name)
 
 
-def get_symbol_options(doc, category, none_label):
-    """Map "Family: Type" to type ElementId; the none label maps to invalid."""
+def get_title_block_options(doc):
+    """Map "Family: Type" to title block type ElementId; none maps to invalid."""
     symbols = (
         DB.FilteredElementCollector(doc)
-        .OfCategory(category)
+        .OfCategory(DB.BuiltInCategory.OST_TitleBlocks)
         .WhereElementIsElementType()
         .ToElements()
     )
-    options = {none_label: DB.ElementId.InvalidElementId}
+    options = {NO_TITLE_BLOCK_LABEL: DB.ElementId.InvalidElementId}
     for symbol in symbols:
         options[symbol_label(symbol)] = symbol.Id
     return options
@@ -96,29 +86,10 @@ def default_title_block(options):
     return labels[0] if labels else NO_TITLE_BLOCK_LABEL
 
 
-def ask_layout_parameters(doc):
-    """Show the layout form seeded from the constants; return values or None."""
-    annotation_options = get_symbol_options(
-        doc, DB.BuiltInCategory.OST_GenericAnnotation, TEXT_NOTE_LABEL
-    )
-    title_block_options = get_symbol_options(
-        doc, DB.BuiltInCategory.OST_TitleBlocks, NO_TITLE_BLOCK_LABEL
-    )
-
+def ask_parameters(doc):
+    """Show the legend and sheet form; return values or None."""
+    title_block_options = get_title_block_options(doc)
     components = [
-        rpw_forms.Label("Column Spacing (mm):"),
-        rpw_forms.TextBox("col_space", Text=str(COLUMN_SPACING_MM)),
-        rpw_forms.Label("Row Spacing (mm):"),
-        rpw_forms.TextBox("row_space", Text=str(ROW_SPACING_MM)),
-        rpw_forms.Label("Columns per Legend:"),
-        rpw_forms.TextBox("cols", Text=str(COLUMNS_PER_LEGEND)),
-        rpw_forms.Label("Rows per Legend:"),
-        rpw_forms.TextBox("rows", Text=str(ROWS_PER_LEGEND)),
-        rpw_forms.Label("Wall Length (mm):"),
-        rpw_forms.TextBox("wall_len", Text=str(WALL_LENGTH_MM)),
-        rpw_forms.Separator(),
-        rpw_forms.Label("Label Annotation:"),
-        rpw_forms.ComboBox("annotation", annotation_options, default=TEXT_NOTE_LABEL),
         rpw_forms.Label("Legend Name:"),
         rpw_forms.TextBox("legend_name", Text=LEGEND_NAME),
         rpw_forms.Separator(),
@@ -139,57 +110,21 @@ def ask_layout_parameters(doc):
 
     if not form.values:
         return None
-
-    try:
-        params = {
-            "col_space": mm_to_ft(float(form.values["col_space"])),
-            "row_space": mm_to_ft(float(form.values["row_space"])),
-            "cols": int(form.values["cols"]),
-            "rows": int(form.values["rows"]),
-            "wall_len": mm_to_ft(float(form.values["wall_len"])),
-        }
-    except ValueError:
-        forms.alert("Please enter valid numeric values in the number fields.")
-        return None
-
-    if params["cols"] < 1 or params["rows"] < 1:
-        forms.alert("Columns and rows per legend must be at least 1.")
-        return None
-
-    params["annotation_id"] = form.values["annotation"]
-    params["legend_name"] = form.values["legend_name"].strip() or LEGEND_NAME
-    params["sheet_number"] = form.values["sheet_number"].strip()
-    params["sheet_name"] = form.values["sheet_name"].strip() or SHEET_NAME
-    params["title_block_id"] = form.values["title_block"]
-    return params
-
-
-def find_base_component(doc, view):
-    components = (
-        DB.FilteredElementCollector(doc, view.Id)
-        .OfCategory(DB.BuiltInCategory.OST_LegendComponents)
-        .WhereElementIsNotElementType()
-        .ToElements()
-    )
-    return components[0] if components else None
-
-
-def get_centre(view, element):
-    """Centre of a legend component; Location is unreliable so use its bounds."""
-    bbox = element.get_BoundingBox(view)
-    if not bbox:
-        return None
-    return DB.XYZ((bbox.Min.X + bbox.Max.X) / 2.0, (bbox.Min.Y + bbox.Max.Y) / 2.0, 0)
+    return {
+        "legend_name": form.values["legend_name"].strip() or LEGEND_NAME,
+        "sheet_number": form.values["sheet_number"].strip(),
+        "sheet_name": form.values["sheet_name"].strip() or SHEET_NAME,
+        "title_block_id": form.values["title_block"],
+    }
 
 
 def activate_symbol(doc, symbol_id):
     if symbol_id == DB.ElementId.InvalidElementId:
-        return None
+        return
     symbol = doc.GetElement(symbol_id)
     if not symbol.IsActive:
         symbol.Activate()
         doc.Regenerate()
-    return symbol
 
 
 def unique_name(name, taken):
@@ -221,86 +156,6 @@ def duplicate_legend(template, name, taken_names):
     new_view = revit.doc.GetElement(template.Duplicate(duplicate_option))
     new_view.Name = unique_name(name, taken_names)
     return new_view
-
-
-def place_label(
-    doc, view, wall_type, new_comp, text_pt, annotation, text_type, warnings
-):
-    if annotation:
-        anno = doc.Create.NewFamilyInstance(text_pt, annotation, view)
-        legend_tag_lib.tag_annotation(anno, new_comp, warnings)
-        return
-
-    type_mark_param = wall_type.get_Parameter(DB.BuiltInParameter.ALL_MODEL_TYPE_MARK)
-    type_mark = (
-        type_mark_param.AsString()
-        if type_mark_param and type_mark_param.AsString()
-        else DB.Element.Name.__get__(wall_type)
-    )
-    if text_type:
-        DB.TextNote.Create(doc, view.Id, text_pt, type_mark, text_type.Id)
-
-
-def place_wall_types(doc, view, wall_types, params, annotation, text_type, warnings):
-    """Copy the view's base component into a grid for `wall_types`; return count."""
-    base_comp = find_base_component(doc, view)
-    base_loc = get_centre(view, base_comp) if base_comp else None
-    if not base_loc:
-        raise Exception(
-            "No legend component found in duplicated view '{}'.".format(view.Name)
-        )
-
-    col_spacing = params["col_space"]
-    row_spacing = params["row_space"]
-    placed = 0
-
-    for i, wt in enumerate(wall_types):
-        col = i % params["cols"]
-        row = i // params["cols"]
-        cell_x = col * col_spacing
-        cell_top = -row * row_spacing
-
-        # Legend components are anchored by their centreline, so drop by half the width
-        # to put the interior face flush with the top of the cell
-        target_pt = DB.XYZ(cell_x + col_spacing / 2.0, cell_top - wt.Width / 2.0, 0)
-        text_pt = DB.XYZ(cell_x + col_spacing / 2.0, cell_top - row_spacing / 2.0, 0)
-
-        try:
-            new_ids = DB.ElementTransformUtils.CopyElement(
-                doc, base_comp.Id, target_pt - base_loc
-            )
-            new_comp = doc.GetElement(new_ids[0])
-
-            comp_param = new_comp.get_Parameter(DB.BuiltInParameter.LEGEND_COMPONENT)
-            if comp_param and not comp_param.IsReadOnly:
-                comp_param.Set(wt.Id)
-
-            view_param = new_comp.get_Parameter(
-                DB.BuiltInParameter.LEGEND_COMPONENT_VIEW
-            )
-            if view_param and not view_param.IsReadOnly:
-                view_param.Set(-8)
-
-            length_param = new_comp.LookupParameter(
-                "Host Length"
-            ) or new_comp.LookupParameter("Component Length")
-            if length_param and not length_param.IsReadOnly:
-                length_param.Set(params["wall_len"])
-
-            place_label(
-                doc, view, wt, new_comp, text_pt, annotation, text_type, warnings
-            )
-            placed += 1
-
-        except Exception as e:
-            logger.error(
-                "Failed to layout legend component for {}: {}".format(
-                    DB.Element.Name.__get__(wt), e
-                )
-            )
-
-    doc.Delete(base_comp.Id)
-    return placed
 
 
 def offset_sheet_number(number, offset):
@@ -342,7 +197,32 @@ def resolve_sheet_numbers(doc, first_number, count):
     return numbers
 
 
-def create_sheet_with_view(doc, view, number, name, title_block_id):
+def get_origin_on_sheet(viewport):
+    """Where the legend's 0,0 sits on the sheet, or None if it cannot be read."""
+    try:
+        return viewport.GetProjectionToSheetTransform().OfPoint(DB.XYZ.Zero)
+    except Exception as error:
+        logger.warning(
+            "Could not read the legend origin on its sheet: {}".format(error)
+        )
+        return None
+
+
+def get_target_origin(doc, template, settings):
+    """Sheet position for each legend's 0,0: the template's own, else the settings."""
+    for viewport in DB.FilteredElementCollector(doc).OfClass(DB.Viewport):
+        if viewport.ViewId == template.Id:
+            origin = get_origin_on_sheet(viewport)
+            if origin:
+                return origin
+    return DB.XYZ(
+        lib.mm_to_ft(settings["sheet_origin_x_mm"]),
+        lib.mm_to_ft(settings["sheet_origin_y_mm"]),
+        0,
+    )
+
+
+def create_sheet_with_view(doc, view, number, name, title_block_id, target_origin):
     sheet = DB.ViewSheet.Create(doc, title_block_id)
     sheet.SheetNumber = number
     sheet.Name = name
@@ -350,7 +230,12 @@ def create_sheet_with_view(doc, view, number, name, title_block_id):
     centre = DB.XYZ(
         (outline.Min.U + outline.Max.U) / 2.0, (outline.Min.V + outline.Max.V) / 2.0, 0
     )
-    DB.Viewport.Create(doc, sheet.Id, view.Id, centre)
+    viewport = DB.Viewport.Create(doc, sheet.Id, view.Id, centre)
+    doc.Regenerate()
+    origin = get_origin_on_sheet(viewport)
+    if origin:
+        shift = DB.XYZ(target_origin.X - origin.X, target_origin.Y - origin.Y, 0)
+        viewport.SetBoxCenter(viewport.GetBoxCenter() + shift)
     return sheet
 
 
@@ -361,44 +246,38 @@ def report(legend_count, placed, sheet_count, warnings):
         "Sheets created: {}".format(sheet_count),
     ]
     if warnings:
-        lines.append("\nWARNINGS (Mismatched Numeric Values):")
+        lines.append("\nWARNINGS:")
         lines.extend(sorted(set(warnings)))
     forms.alert("\n".join(lines), title="Complete")
 
 
 def layout_walls_in_legend():
     doc = revit.doc
-    template = doc.ActiveView
 
-    if template.ViewType != DB.ViewType.Legend:
-        forms.alert(
-            "Please run this script from a Legend view.",
-            title="Invalid View",
-            warn_icon=True,
-        )
-        return
+    lib.ensure_wall_legend_parameters()
+    settings = lib.load_settings()
+    template = lib.choose_template(doc, settings)
 
-    if not find_base_component(doc, template):
+    slots, warnings = lib.read_slots(doc, template)
+    capacity = len([s for s in slots if s.usable])
+    if not capacity:
         forms.alert(
-            "The active legend is used as the template and must contain one legend "
-            "component (of any type).\n\nPlace one manually, then run the script again.",
-            title="Action Required",
+            "The template '{}' has no plan or section legend components.".format(
+                template.Name
+            ),
             warn_icon=True,
+            exitscript=True,
         )
-        return
 
     wall_types = pick_wall_types(doc)
     if not wall_types:
         return
 
-    params = ask_layout_parameters(doc)
+    params = ask_parameters(doc)
     if not params:
         return
 
-    page_size = params["cols"] * params["rows"]
-    pages = [
-        wall_types[i : i + page_size] for i in range(0, len(wall_types), page_size)
-    ]
+    pages = [wall_types[i : i + capacity] for i in range(0, len(wall_types), capacity)]
 
     sheet_numbers = []
     if params["sheet_number"]:
@@ -406,18 +285,16 @@ def layout_walls_in_legend():
         if sheet_numbers is None:
             return
 
-    text_type = DB.FilteredElementCollector(doc).OfClass(DB.TextNoteType).FirstElement()
+    target_origin = get_target_origin(doc, template, settings)
     taken_view_names = set(
         v.Name for v in DB.FilteredElementCollector(doc).OfClass(DB.View)
     )
     legend_suffixes = sheet_numbers or next_legend_numbers(
         params["legend_name"], taken_view_names, len(pages)
     )
-    warnings = []
     placed = 0
 
     with revit.Transaction("Layout Wall Legends"):
-        annotation = activate_symbol(doc, params["annotation_id"])
         activate_symbol(doc, params["title_block_id"])
 
         for index, page in enumerate(pages):
@@ -426,9 +303,7 @@ def layout_walls_in_legend():
                 "{} {}".format(params["legend_name"], legend_suffixes[index]),
                 taken_view_names,
             )
-            placed += place_wall_types(
-                doc, view, page, params, annotation, text_type, warnings
-            )
+            placed += lib.fill_page(doc, view, slots, page, warnings)
 
             if sheet_numbers:
                 create_sheet_with_view(
@@ -437,6 +312,7 @@ def layout_walls_in_legend():
                     sheet_numbers[index],
                     page_name(params["sheet_name"], index, len(pages)),
                     params["title_block_id"],
+                    target_origin,
                 )
 
     report(len(pages), placed, len(sheet_numbers), warnings)

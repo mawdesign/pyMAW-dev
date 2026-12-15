@@ -1,0 +1,316 @@
+# -*- coding: utf-8 -*-
+"""Shared helpers for the wall legend tools.
+
+Settings are stored as one line of JSON in the Project Information parameter
+named by SETTINGS_PARAM. A template is a legend view whose name starts with
+TEMPLATE_PREFIX. It holds one Legend Component per slot, each paired with a
+Generic Annotation, and generated legends are duplicates of it.
+"""
+
+# # -------------- Standard Library Imports --------------
+import json
+
+# # ------------------ pyRevit Imports -------------------
+from pyrevit import revit, DB, forms, script
+from pyrevit.framework import List
+
+# # ------------------- module imports -------------------
+from legend_tag_lib import (
+    COMPONENT_ID_PARAM,
+    ensure_parameters,
+    find_parameter,
+    get_id_value,
+    get_linked_component_id,
+    set_component_link,
+    tag_annotation,
+)
+
+logger = script.get_logger()
+
+SETTINGS_PARAM = "WALL_LEGEND_SETTINGS"
+SETTINGS_GUID = "3e861186-b229-4b51-8162-b40110d97daa"
+TEMPLATE_PREFIX = "_TEMPLATE WALL LEGEND"
+MM_PER_FOOT = 304.8
+MOVE_TOLERANCE_FT = 1e-4
+
+
+def default_settings():
+    return {
+        "template_name": None,
+        "sheet_origin_x_mm": 0.0,
+        "sheet_origin_y_mm": 0.0,
+        "section_stud_base_offset_mm": 0.0,
+        "layer_elements": {},
+    }
+
+
+def mm_to_ft(mm):
+    return mm / MM_PER_FOOT
+
+
+def ensure_wall_legend_parameters():
+    ensure_parameters(
+        [
+            (SETTINGS_PARAM, DB.BuiltInCategory.OST_ProjectInformation),
+            (COMPONENT_ID_PARAM, DB.BuiltInCategory.OST_GenericAnnotation),
+        ]
+    )
+
+
+def load_settings():
+    settings = default_settings()
+    parameter = find_parameter(
+        revit.doc.ProjectInformation, SETTINGS_PARAM, SETTINGS_GUID
+    )
+    if not parameter or not parameter.HasValue:
+        return settings
+    try:
+        settings.update(json.loads(parameter.AsString()))
+    except ValueError:
+        logger.warning("Saved wall legend settings are invalid; using defaults.")
+    return settings
+
+
+def save_settings(settings):
+    parameter = find_parameter(
+        revit.doc.ProjectInformation, SETTINGS_PARAM, SETTINGS_GUID
+    )
+    if not parameter or parameter.IsReadOnly:
+        forms.alert("The {} parameter is not available.".format(SETTINGS_PARAM))
+        return False
+    text = json.dumps(settings, sort_keys=True, separators=(",", ":"))
+    try:
+        with revit.Transaction("Wall Legends: Save settings"):
+            parameter.Set(text)
+    except Exception as error:
+        forms.alert(
+            "Could not save settings. Another user may be editing Project "
+            "Information.\n\n{}".format(error)
+        )
+        return False
+    return True
+
+
+def find_template_legends(doc):
+    prefix = TEMPLATE_PREFIX.lower()
+    return [
+        view
+        for view in DB.FilteredElementCollector(doc).OfClass(DB.View)
+        if view.ViewType == DB.ViewType.Legend
+        and not view.IsTemplate
+        and view.Name.lower().startswith(prefix)
+    ]
+
+
+def choose_template(doc, settings):
+    """The template legend to use, asking only if several exist and none is saved."""
+    templates = find_template_legends(doc)
+    if not templates:
+        forms.alert(
+            "No legend found with a name starting '{}'.".format(TEMPLATE_PREFIX),
+            exitscript=True,
+        )
+    saved = [t for t in templates if t.Name == settings.get("template_name")]
+    if saved:
+        return saved[0]
+    if len(templates) == 1:
+        return templates[0]
+    by_name = dict((t.Name, t) for t in templates)
+    selected = forms.SelectFromList.show(
+        sorted(by_name), title="Select template legend", button_name="Use template"
+    )
+    if not selected:
+        script.exit()
+    settings["template_name"] = selected
+    save_settings(settings)
+    return by_name[selected]
+
+
+def collect_in_view(doc, view, category):
+    return list(
+        DB.FilteredElementCollector(doc, view.Id)
+        .OfCategory(category)
+        .WhereElementIsNotElementType()
+    )
+
+
+def get_element_point(view, element):
+    """Insertion point of an annotation or centre of a component's bounds."""
+    location = element.Location
+    if isinstance(location, DB.LocationPoint):
+        return DB.XYZ(location.Point.X, location.Point.Y, 0)
+    bbox = element.get_BoundingBox(view)
+    if not bbox:
+        return None
+    return DB.XYZ((bbox.Min.X + bbox.Max.X) / 2.0, (bbox.Min.Y + bbox.Max.Y) / 2.0, 0)
+
+
+def get_view_kind(component):
+    """Return the component's view as plan, section or elevation (None if unknown)."""
+    parameter = component.get_Parameter(DB.BuiltInParameter.LEGEND_COMPONENT_VIEW)
+    text = ((parameter.AsValueString() if parameter else "") or "").lower()
+    for kind in ("elevation", "section", "plan"):
+        if kind in text:
+            return kind
+    return None
+
+
+class Slot(object):
+    """One template position: a Legend Component and its paired annotation.
+
+    Note: top and right are the component's bounds in the template. The exterior
+    face is the top in plan and the right in section, and replacement components
+    are moved so that face lands where the template's did.
+    """
+
+    def __init__(self, view, component, annotation, kind):
+        bbox = component.get_BoundingBox(view)
+        self.kind = kind
+        self.usable = kind in ("plan", "section")
+        self.component_point = get_element_point(view, component)
+        self.annotation_point = (
+            get_element_point(view, annotation) if annotation else None
+        )
+        self.has_annotation = annotation is not None
+        self.top = bbox.Max.Y
+        self.right = bbox.Max.X
+        self.height = bbox.Max.Y - bbox.Min.Y
+
+
+def pair_annotations(view, components, annotations):
+    """Pair each component with an annotation by link, then by nearest unused."""
+    by_id = dict((get_id_value(c.Id), c) for c in components)
+    paired = {}
+    for annotation in annotations:
+        linked = by_id.get(get_linked_component_id(annotation))
+        if linked is not None and get_id_value(linked.Id) not in paired:
+            paired[get_id_value(linked.Id)] = annotation
+    unused = [a for a in annotations if a not in paired.values()]
+    for component in components:
+        key = get_id_value(component.Id)
+        if key in paired or not unused:
+            continue
+        point = get_element_point(view, component)
+        nearest = min(
+            unused, key=lambda a: point.DistanceTo(get_element_point(view, a))
+        )
+        paired[key] = nearest
+        unused.remove(nearest)
+    return paired
+
+
+def order_slots(slots):
+    """Reading order: rows from the top, each row left to right."""
+    tolerance = max(min(s.height for s in slots) * 0.5, MOVE_TOLERANCE_FT)
+    ordered = sorted(slots, key=lambda s: -s.component_point.Y)
+    rows, row_y = [], None
+    for slot in ordered:
+        if row_y is None or slot.component_point.Y < row_y - tolerance:
+            rows.append([])
+            row_y = slot.component_point.Y
+        rows[-1].append(slot)
+    return [s for row in rows for s in sorted(row, key=lambda s: s.component_point.X)]
+
+
+def read_slots(doc, view):
+    """Slots of a template legend in reading order, plus warnings."""
+    components = collect_in_view(doc, view, DB.BuiltInCategory.OST_LegendComponents)
+    annotations = collect_in_view(doc, view, DB.BuiltInCategory.OST_GenericAnnotation)
+    paired = pair_annotations(view, components, annotations)
+    warnings, slots = [], []
+    for component in components:
+        kind = get_view_kind(component)
+        if kind is None:
+            warnings.append("A template component has an unrecognised view; plan used.")
+            kind = "plan"
+        annotation = paired.get(get_id_value(component.Id))
+        if kind == "elevation":
+            warnings.append("Template elevation components are skipped.")
+        elif annotation is None:
+            warnings.append("A template component has no annotation to pair with.")
+        slots.append(Slot(view, component, annotation, kind))
+    return (order_slots(slots) if slots else []), sorted(set(warnings))
+
+
+def nearest_to(view, point, elements):
+    if not elements:
+        return None
+    return min(elements, key=lambda e: point.DistanceTo(get_element_point(view, e)))
+
+
+def bind_slots(doc, slots, view):
+    """Match template slots to the identically placed elements of a duplicate."""
+    components = collect_in_view(doc, view, DB.BuiltInCategory.OST_LegendComponents)
+    annotations = collect_in_view(doc, view, DB.BuiltInCategory.OST_GenericAnnotation)
+    bound = []
+    for slot in slots:
+        component = nearest_to(view, slot.component_point, components)
+        annotation = (
+            nearest_to(view, slot.annotation_point, annotations)
+            if slot.has_annotation
+            else None
+        )
+        if component is None:
+            raise Exception(
+                "No legend component found in duplicated view '{}'.".format(view.Name)
+            )
+        bound.append((slot, component, annotation))
+    return bound
+
+
+def align_to_slot(doc, view, component, slot):
+    """Move a retyped component so its exterior face sits where the template's did."""
+    bbox = component.get_BoundingBox(view)
+    if slot.kind == "plan":
+        offset = DB.XYZ(0, slot.top - bbox.Max.Y, 0)
+    else:
+        offset = DB.XYZ(slot.right - bbox.Max.X, 0, 0)
+    if offset.GetLength() > MOVE_TOLERANCE_FT:
+        DB.ElementTransformUtils.MoveElement(doc, component.Id, offset)
+
+
+def fill_page(doc, view, slots, wall_types, warnings):
+    """Retype, align, tag and link one duplicated legend; returns the count placed."""
+    unused = List[DB.ElementId]()
+    assigned = []
+    remaining = list(wall_types)
+    for slot, component, annotation in bind_slots(doc, slots, view):
+        if not slot.usable or not remaining:
+            unused.Add(component.Id)
+            if annotation:
+                unused.Add(annotation.Id)
+            continue
+        parameter = component.get_Parameter(DB.BuiltInParameter.LEGEND_COMPONENT)
+        if not parameter or parameter.IsReadOnly:
+            raise Exception("A legend component's type cannot be changed.")
+        wall_type = remaining.pop(0)
+        parameter.Set(wall_type.Id)
+        assigned.append((slot, component, annotation, wall_type))
+    if unused.Count:
+        doc.Delete(unused)
+    doc.Regenerate()
+
+    placed = 0
+    link_failed = False
+    for slot, component, annotation, wall_type in assigned:
+        try:
+            align_to_slot(doc, view, component, slot)
+            if annotation:
+                tag_annotation(annotation, component, warnings)
+                link_failed = (
+                    not set_component_link(annotation, component) or link_failed
+                )
+            placed += 1
+        except Exception as error:
+            logger.error(
+                "Failed to lay out {}: {}".format(
+                    DB.Element.Name.__get__(wall_type), error
+                )
+            )
+    if link_failed:
+        warnings.append(
+            "{} could not be written; annotations are not linked.".format(
+                COMPONENT_ID_PARAM
+            )
+        )
+    return placed

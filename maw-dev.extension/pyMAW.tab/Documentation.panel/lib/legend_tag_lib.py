@@ -11,12 +11,116 @@ It also supports layered element parsing using 'STRUCTURE' and 'STRUCTURE TEMPLA
 # # -------------- Standard Library Imports --------------
 import re
 
+# # -------------- Standard Library Imports --------------
+import os.path as op
+
 # # ------------------ pyRevit Imports -------------------
-from pyrevit import revit, DB, script
+from pyrevit import revit, DB, script, HOST_APP
+from pyrevit.compat import get_elementid_value_func
+
+from System import Guid, Int64
 
 # Get current document and pyRevit script engine
 doc = revit.doc
 logger = script.get_logger()
+get_id_value = get_elementid_value_func()
+
+PARAMETER_FILE = op.join(op.dirname(__file__), "legend_tag_parameters.txt")
+COMPONENT_ID_PARAM = "LEGEND_COMPONENT_ID"
+COMPONENT_ID_GUID = "be69c29f-2cc2-46b3-89eb-01411f623284"
+
+
+def find_parameter(element, name, guid):
+    return element.get_Parameter(Guid(guid)) or element.LookupParameter(name)
+
+
+def get_bound_parameter_names():
+    names = set()
+    iterator = doc.ParameterBindings.ForwardIterator()
+    while iterator.MoveNext():
+        names.add(iterator.Key.Name)
+    return names
+
+
+def ensure_parameters(required):
+    """Add any missing shared parameters from PARAMETER_FILE to the project.
+
+    Args:
+        required: list of (parameter name, BuiltInCategory) pairs. Each is bound
+            as an instance parameter to its category.
+    """
+    bound = get_bound_parameter_names()
+    missing = [(name, cat) for name, cat in required if name not in bound]
+    if not missing:
+        return
+    app = HOST_APP.app
+    previous_file = app.SharedParametersFilename
+    app.SharedParametersFilename = PARAMETER_FILE
+    try:
+        definitions = dict(
+            (d.Name, d)
+            for group in app.OpenSharedParameterFile().Groups
+            for d in group.Definitions
+        )
+        with revit.Transaction("Legend Tag: Add parameters"):
+            for name, built_in_category in missing:
+                categories = app.Create.NewCategorySet()
+                category = doc.Settings.Categories.get_Item(built_in_category)
+                categories.Insert(category)
+                binding = app.Create.NewInstanceBinding(categories)
+                doc.ParameterBindings.Insert(
+                    definitions[name], binding, DB.GroupTypeId.Data
+                )
+    finally:
+        app.SharedParametersFilename = previous_file
+
+
+def ensure_component_id_parameter():
+    ensure_parameters([(COMPONENT_ID_PARAM, DB.BuiltInCategory.OST_GenericAnnotation)])
+
+
+def make_element_id(value):
+    """Builds an ElementId from a Python int.
+
+    Note: Revit 2024+ ElementId has Int32 and Int64 constructors, and IronPython
+    cannot choose between them for a plain int.
+    """
+    return DB.ElementId(Int64(value))
+
+
+def get_linked_component_id(annotation):
+    """Element Id value stored on an annotation, or None."""
+    parameter = find_parameter(annotation, COMPONENT_ID_PARAM, COMPONENT_ID_GUID)
+    if not parameter or not parameter.HasValue:
+        return None
+    text = (parameter.AsString() or "").strip()
+    return int(text) if text.isdigit() else None
+
+
+def get_linked_component(annotation):
+    """The Legend Component in the annotation's view that it is linked to, or None."""
+    value = get_linked_component_id(annotation)
+    if not value:
+        return None
+    element = doc.GetElement(make_element_id(value))
+    if (
+        element
+        and element.Category
+        and get_id_value(element.Category.Id)
+        == int(DB.BuiltInCategory.OST_LegendComponents)
+        and element.OwnerViewId == annotation.OwnerViewId
+    ):
+        return element
+    return None
+
+
+def set_component_link(annotation, component):
+    """Store the component's Id on the annotation; False if it cannot be written."""
+    parameter = find_parameter(annotation, COMPONENT_ID_PARAM, COMPONENT_ID_GUID)
+    if not parameter or parameter.IsReadOnly:
+        return False
+    parameter.Set(str(get_id_value(component.Id)))
+    return True
 
 
 def get_location(elem):
@@ -194,7 +298,7 @@ instances_cache = {}
 
 def get_instances(type_elem):
     """Model instances of a type, cached per type id."""
-    t_id = type_elem.Id.IntegerValue
+    t_id = get_id_value(type_elem.Id)
     if t_id in instances_cache:
         return instances_cache[t_id]
     cat_id = type_elem.Category.Id
@@ -204,7 +308,7 @@ def get_instances(type_elem):
         .WhereElementIsNotElementType()
         .ToElements()
     )
-    matched = [i for i in all_cat_instances if i.GetTypeId().IntegerValue == t_id]
+    matched = [i for i in all_cat_instances if get_id_value(i.GetTypeId()) == t_id]
     instances_cache[t_id] = matched
     return matched
 
