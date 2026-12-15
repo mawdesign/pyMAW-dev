@@ -4,8 +4,8 @@
 Duplicates a template legend (a legend named "_TEMPLATE WALL LEGEND ...") once per
 page of selected wall types. Each template slot, a Legend Component with its paired
 Generic Annotation, is retyped to a wall type and tagged by legend_tag_lib. Unused
-slots are removed, and the legends can be placed on new sheets with their origin
-at a fixed point.
+slots are removed, and the legends can be placed on new sheets with the bottom
+left corner of the legend box at a fixed point.
 """
 
 # # -------------- Standard Library Imports --------------
@@ -27,6 +27,8 @@ LEGEND_NAME = "WALL TYPES"
 SHEET_NAME = "Wall Types"
 FIRST_SHEET_NUMBER = ""
 NO_TITLE_BLOCK_LABEL = "<No title block>"
+DEFAULT_VIEWPORT_LABEL = "<Default viewport type>"
+PREFERRED_VIEWPORT_TYPE = "No Title"
 
 
 class WallTypeChoice(object):
@@ -86,9 +88,29 @@ def default_title_block(options):
     return labels[0] if labels else NO_TITLE_BLOCK_LABEL
 
 
-def ask_parameters(doc):
+def get_viewport_type_options(doc):
+    """Map viewport type names to ElementIds; the default label maps to invalid."""
+    types = (
+        DB.FilteredElementCollector(doc)
+        .OfCategory(DB.BuiltInCategory.OST_Viewports)
+        .WhereElementIsElementType()
+        .ToElements()
+    )
+    options = {DEFAULT_VIEWPORT_LABEL: DB.ElementId.InvalidElementId}
+    for viewport_type in types:
+        options[DB.Element.Name.__get__(viewport_type)] = viewport_type.Id
+    return options
+
+
+def ask_parameters(doc, settings):
     """Show the legend and sheet form; return values or None."""
     title_block_options = get_title_block_options(doc)
+    viewport_options = get_viewport_type_options(doc)
+    viewport_default = (
+        PREFERRED_VIEWPORT_TYPE
+        if PREFERRED_VIEWPORT_TYPE in viewport_options
+        else DEFAULT_VIEWPORT_LABEL
+    )
     components = [
         rpw_forms.Label("Legend Name:"),
         rpw_forms.TextBox("legend_name", Text=LEGEND_NAME),
@@ -103,6 +125,12 @@ def ask_parameters(doc):
             title_block_options,
             default=default_title_block(title_block_options),
         ),
+        rpw_forms.Label("Viewport Type:"),
+        rpw_forms.ComboBox("viewport_type", viewport_options, default=viewport_default),
+        rpw_forms.Label("Legend Bottom Left on Sheet, X (mm):"),
+        rpw_forms.TextBox("corner_x", Text=str(settings["sheet_origin_x_mm"])),
+        rpw_forms.Label("Legend Bottom Left on Sheet, Y (mm):"),
+        rpw_forms.TextBox("corner_y", Text=str(settings["sheet_origin_y_mm"])),
         rpw_forms.Button("Continue"),
     ]
     form = rpw_forms.FlexForm("Wall Legend Parameters", components)
@@ -110,7 +138,18 @@ def ask_parameters(doc):
 
     if not form.values:
         return None
+    try:
+        corner = DB.XYZ(
+            lib.mm_to_ft(float(form.values["corner_x"])),
+            lib.mm_to_ft(float(form.values["corner_y"])),
+            0,
+        )
+    except ValueError:
+        forms.alert("Please enter valid numbers for the sheet position.")
+        return None
     return {
+        "corner": corner,
+        "viewport_type_id": form.values["viewport_type"],
         "legend_name": form.values["legend_name"].strip() or LEGEND_NAME,
         "sheet_number": form.values["sheet_number"].strip(),
         "sheet_name": form.values["sheet_name"].strip() or SHEET_NAME,
@@ -197,33 +236,9 @@ def resolve_sheet_numbers(doc, first_number, count):
     return numbers
 
 
-def get_origin_on_sheet(viewport):
-    """Where the legend's 0,0 sits on the sheet, or None if it cannot be read."""
-    try:
-        return viewport.GetProjectionToSheetTransform().OfPoint(DB.XYZ.Zero)
-    except Exception as error:
-        logger.warning(
-            "Could not read the legend origin on its sheet: {}".format(error)
-        )
-        return None
-
-
-def get_target_origin(doc, template, settings):
-    """Sheet position for each legend's 0,0: the template's own, else the settings."""
-    for viewport in DB.FilteredElementCollector(doc).OfClass(DB.Viewport):
-        if viewport.ViewId == template.Id:
-            origin = get_origin_on_sheet(viewport)
-            if origin:
-                return origin
-    return DB.XYZ(
-        lib.mm_to_ft(settings["sheet_origin_x_mm"]),
-        lib.mm_to_ft(settings["sheet_origin_y_mm"]),
-        0,
-    )
-
-
-def create_sheet_with_view(doc, view, number, name, title_block_id, target_origin):
-    sheet = DB.ViewSheet.Create(doc, title_block_id)
+def create_sheet_with_view(doc, view, number, name, params):
+    """Create a sheet and place the legend with its box's bottom left on the corner."""
+    sheet = DB.ViewSheet.Create(doc, params["title_block_id"])
     sheet.SheetNumber = number
     sheet.Name = name
     outline = sheet.Outline
@@ -231,11 +246,12 @@ def create_sheet_with_view(doc, view, number, name, title_block_id, target_origi
         (outline.Min.U + outline.Max.U) / 2.0, (outline.Min.V + outline.Max.V) / 2.0, 0
     )
     viewport = DB.Viewport.Create(doc, sheet.Id, view.Id, centre)
+    if params["viewport_type_id"] != DB.ElementId.InvalidElementId:
+        viewport.ChangeTypeId(params["viewport_type_id"])
     doc.Regenerate()
-    origin = get_origin_on_sheet(viewport)
-    if origin:
-        shift = DB.XYZ(target_origin.X - origin.X, target_origin.Y - origin.Y, 0)
-        viewport.SetBoxCenter(viewport.GetBoxCenter() + shift)
+    corner = viewport.GetBoxOutline().MinimumPoint
+    shift = DB.XYZ(params["corner"].X - corner.X, params["corner"].Y - corner.Y, 0)
+    viewport.SetBoxCenter(viewport.GetBoxCenter() + shift)
     return sheet
 
 
@@ -274,7 +290,7 @@ def layout_walls_in_legend():
     if not wall_types:
         return
 
-    params = ask_parameters(doc)
+    params = ask_parameters(doc, settings)
     if not params:
         return
 
@@ -286,7 +302,6 @@ def layout_walls_in_legend():
         if sheet_numbers is None:
             return
 
-    target_origin = get_target_origin(doc, template, settings)
     taken_view_names = set(
         v.Name for v in DB.FilteredElementCollector(doc).OfClass(DB.View)
     )
@@ -312,8 +327,7 @@ def layout_walls_in_legend():
                     view,
                     sheet_numbers[index],
                     page_name(params["sheet_name"], index, len(pages)),
-                    params["title_block_id"],
-                    target_origin,
+                    params,
                 )
 
     report(len(pages), placed, len(sheet_numbers), warnings)
