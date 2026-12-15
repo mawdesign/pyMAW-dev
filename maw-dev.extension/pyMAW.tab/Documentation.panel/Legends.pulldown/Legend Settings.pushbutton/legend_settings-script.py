@@ -6,7 +6,10 @@ import json
 import os
 
 # # ------------------ .NET Imports ----------------------
-from System.Windows.Media import Brushes
+import clr
+
+clr.AddReference("PresentationCore")
+from System.Windows.Media import Brushes  # noqa: E402
 
 # # ------------------ pyRevit Imports -------------------
 from pyrevit import revit, DB, forms, script
@@ -38,6 +41,7 @@ draw_insulation            true / false. Remembers the last "Draw insulation
                            batting" tick box.
 sheet_origin_x_mm          Sheet position of the legend's bottom-left corner,
 sheet_origin_y_mm          in mm. Remembers the last form values.
+place_studs                true / false. Remembers the last "Place studs" tick box.
 section_stud_base_offset_mm
                            Extra distance, in mm, a stud sits above the base of
                            a section legend component. Default 0.
@@ -67,7 +71,7 @@ insulation
     materials: they should not get batting.
     Later: "Family : Type" will draw a line-based detail family.
 
-stud   (not drawn yet: stage C)
+stud
     A detail item placed in each framing layer, over the insulation.
     family   Detail Item family name.
     type     Type name pattern. {depth} is replaced by the layer thickness in

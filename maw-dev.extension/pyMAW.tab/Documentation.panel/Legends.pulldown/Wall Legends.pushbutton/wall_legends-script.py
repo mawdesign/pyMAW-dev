@@ -142,6 +142,9 @@ def ask_parameters(doc, settings):
             "Draw insulation batting",
             default=settings["draw_insulation"],
         ),
+        rpw_forms.CheckBox(
+            "place_studs", "Place studs", default=settings["place_studs"]
+        ),
         rpw_forms.Button("Continue"),
     ]
     form = rpw_forms.FlexForm("Wall Legend Parameters", components)
@@ -162,6 +165,7 @@ def ask_parameters(doc, settings):
     return {
         "corner": corner,
         "draw_insulation": form.values["draw_insulation"],
+        "place_studs": form.values["place_studs"],
         "viewport_type_id": form.values["viewport_type"],
         "legend_name": form.values["legend_name"].strip() or settings["legend_name"],
         "sheet_number": form.values["sheet_number"].strip(),
@@ -272,11 +276,13 @@ def create_sheet_with_view(doc, view, number, name, params):
     return sheet
 
 
-def report(legend_count, placed, wall_type_count, sheet_count, insulation, warnings):
+def report(
+    legend_count, placed, wall_type_count, sheet_count, insulation, studs, warnings
+):
     summary = (
         "{} legends, {} of {} wall types placed, {} insulation layers, "
-        "{} sheets".format(
-            legend_count, placed, wall_type_count, insulation, sheet_count
+        "{} studs, {} sheets".format(
+            legend_count, placed, wall_type_count, insulation, studs, sheet_count
         )
     )
     if warnings or placed != wall_type_count:
@@ -332,8 +338,11 @@ def layout_walls_in_legend():
     )
     placed = 0
     insulation = 0
+    studs = 0
     materials_seen = set()
-    layer_elements = settings["layer_elements"] if params["draw_insulation"] else {}
+    layer_elements = lib.filter_layer_elements(
+        settings["layer_elements"], params["draw_insulation"], params["place_studs"]
+    )
 
     with revit.Transaction("Layout Wall Legends"):
         activate_symbol(doc, params["title_block_id"])
@@ -348,11 +357,19 @@ def layout_walls_in_legend():
                     "{} {}".format(params["legend_name"], legend_suffixes[index]),
                     taken_view_names,
                 )
-                page_placed, page_insulation = lib.fill_page(
-                    doc, view, slots, page, warnings, layer_elements, materials_seen
+                page_placed, page_insulation, page_studs = lib.fill_page(
+                    doc,
+                    view,
+                    slots,
+                    page,
+                    warnings,
+                    settings,
+                    layer_elements,
+                    materials_seen,
                 )
                 placed += page_placed
                 insulation += page_insulation
+                studs += page_studs
 
                 if sheet_numbers:
                     create_sheet_with_view(
@@ -367,12 +384,22 @@ def layout_walls_in_legend():
     if params["draw_insulation"] and not insulation:
         warnings.append(lib.explain_no_insulation(layer_elements, materials_seen))
 
-    if params["draw_insulation"] != settings["draw_insulation"]:
-        settings["draw_insulation"] = params["draw_insulation"]
+    changed = False
+    for key in ("draw_insulation", "place_studs"):
+        if params[key] != settings[key]:
+            settings[key] = params[key]
+            changed = True
+    if changed:
         lib.save_settings(settings)
 
     report(
-        len(pages), placed, len(wall_types), len(sheet_numbers), insulation, warnings
+        len(pages),
+        placed,
+        len(wall_types),
+        len(sheet_numbers),
+        insulation,
+        studs,
+        warnings,
     )
 
 

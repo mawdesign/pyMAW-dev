@@ -9,6 +9,8 @@ Generic Annotation, and generated legends are duplicates of it.
 
 # # -------------- Standard Library Imports --------------
 import json
+import math
+import re
 
 # # ------------------ pyRevit Imports -------------------
 from pyrevit import revit, DB, forms, script
@@ -34,6 +36,7 @@ TEMPLATE_PREFIX = "_TEMPLATE WALL LEGEND"
 MM_PER_FOOT = 304.8
 MOVE_TOLERANCE_FT = 1e-4
 BATTING_MARKER = "<Insulation Batting Lines>"
+STUD_DEPTH_TOLERANCE_MM = 5.0
 
 
 def default_settings():
@@ -46,6 +49,7 @@ def default_settings():
         "draw_insulation": True,
         "sheet_origin_x_mm": 0.0,
         "sheet_origin_y_mm": 0.0,
+        "place_studs": True,
         "section_stud_base_offset_mm": 0.0,
         "layer_elements": {},
     }
@@ -312,6 +316,20 @@ def align_to_slot(doc, view, component, slot):
         DB.ElementTransformUtils.MoveElement(doc, component.Id, offset)
 
 
+def filter_layer_elements(layer_elements, insulation, studs):
+    """The mapping reduced to the element kinds switched on."""
+    filtered = {}
+    for name, entry in layer_elements.items():
+        kept = dict(
+            (key, value)
+            for key, value in entry.items()
+            if (key == "insulation" and insulation) or (key == "stud" and studs)
+        )
+        if kept:
+            filtered[name] = kept
+    return filtered
+
+
 def explain_no_insulation(layer_elements, materials_seen):
     """Why nothing was drawn: no mapping, or no mapped material among the layers."""
     mapped = sorted(
@@ -341,12 +359,12 @@ def find_batting_reference(doc, view):
     return None
 
 
-def get_insulation_layers(doc, wall_type, layer_lookup, materials_seen):
+def get_mapped_layers(doc, wall_type, layer_lookup, materials_seen):
     """Return (layers, total width) for a wall type.
 
-    Each layer is (offset from the exterior face, width, insulation setting) for
-    the layers whose material has an insulation entry in the mapping. Material
-    names of every layer are added to `materials_seen`.
+    Each layer is (offset from the exterior face, width, entry) for the layers
+    whose material has an insulation or stud entry in the mapping. Material names
+    of every layer are added to `materials_seen`.
     """
     structure = wall_type.GetCompoundStructure()
     if structure is None:
@@ -357,8 +375,8 @@ def get_insulation_layers(doc, wall_type, layer_lookup, materials_seen):
         entry = layer_lookup.get(material.Name.lower()) if material else None
         if material and layer.Width > 0:
             materials_seen.add(material.Name)
-        if layer.Width > 0 and entry and entry.get("insulation"):
-            layers.append((offset, layer.Width, entry["insulation"]))
+        if layer.Width > 0 and entry and (entry.get("insulation") or entry.get("stud")):
+            layers.append((offset, layer.Width, entry))
         offset += layer.Width
     return layers, offset
 
@@ -373,31 +391,20 @@ def batting_line(kind, bbox, offset, width):
     return DB.Line.CreateBound(DB.XYZ(x, bbox.Min.Y, 0), DB.XYZ(x, bbox.Max.Y, 0))
 
 
-def draw_insulation(
-    doc, view, component, wall_type, kind, reference, lookup, warnings, seen
-):
-    """Copy the reference batting over each mapped layer; returns the number drawn."""
-    layers, total = get_insulation_layers(doc, wall_type, lookup, seen)
-    if not layers:
+def draw_insulation(doc, view, component, kind, bbox, layers, reference, warnings):
+    """Copy the reference batting over each insulation layer; returns the number drawn."""
+    insulated = [layer for layer in layers if layer[2].get("insulation")]
+    if not insulated:
         return 0
     if reference is None:
         warnings.append("The template has no insulation batting line to copy.")
         return 0
-    bbox = component.get_BoundingBox(view)
-    thickness = (
-        (bbox.Max.Y - bbox.Min.Y) if kind == "plan" else (bbox.Max.X - bbox.Min.X)
-    )
-    if abs(thickness - total) > mm_to_ft(1.0):
-        warnings.append(
-            "{}: the component thickness differs from its layers; insulation may "
-            "be misplaced.".format(DB.Element.Name.__get__(wall_type))
-        )
     drawn = 0
-    for offset, width, setting in layers:
-        if setting != BATTING_MARKER:
+    for offset, width, entry in insulated:
+        if entry["insulation"] != BATTING_MARKER:
             warnings.append(
                 "Insulation '{}' is not supported yet; only {} is.".format(
-                    setting, BATTING_MARKER
+                    entry["insulation"], BATTING_MARKER
                 )
             )
             continue
@@ -411,10 +418,106 @@ def draw_insulation(
     return drawn
 
 
-def fill_page(doc, view, slots, wall_types, warnings, layer_elements, seen):
-    """Retype, align, tag, link and insulate one legend.
+def find_stud_symbols(doc, family_name, cache, warnings):
+    """Symbols of a Detail Item family as (name, symbol) pairs; [] with a warning."""
+    key = family_name.lower()
+    if key not in cache:
+        symbols = []
+        for symbol in DB.FilteredElementCollector(doc).OfClass(DB.FamilySymbol):
+            family = symbol.Family
+            if family.Name.lower() != key:
+                continue
+            if family.FamilyPlacementType == DB.FamilyPlacementType.CurveBasedDetail:
+                symbols = None
+                break
+            symbols.append((DB.Element.Name.__get__(symbol), symbol))
+        cache[key] = symbols
+        if symbols is None:
+            warnings.append(
+                "Stud family '{}' is line based, which is not supported yet.".format(
+                    family_name
+                )
+            )
+        elif not symbols:
+            warnings.append(
+                "Stud family '{}' is not loaded in the project.".format(family_name)
+            )
+    return cache[key] or []
 
-    Returns (wall types placed, insulation layers drawn). The template's reference
+
+def match_stud_symbol(symbols, pattern, depth_mm, warnings):
+    """The symbol whose name fits `pattern` with the depth closest to `depth_mm`."""
+    expression = re.compile(
+        "^{}$".format(
+            re.escape(pattern).replace(re.escape("{depth}"), r"(\d+(?:\.\d+)?)")
+        )
+    )
+    candidates = []
+    for name, symbol in symbols:
+        found = expression.match(name)
+        if found:
+            candidates.append(
+                (abs(float(found.group(1)) - depth_mm), float(found.group(1)), symbol)
+            )
+    if not candidates:
+        warnings.append("No stud type matches '{}'.".format(pattern))
+        return None
+    difference, depth, symbol = min(candidates, key=lambda c: (c[0], c[1]))
+    if difference > STUD_DEPTH_TOLERANCE_MM:
+        warnings.append(
+            "The closest stud for a {:.0f} mm layer is {:.0f} mm ('{}').".format(
+                depth_mm, depth, pattern
+            )
+        )
+    return symbol
+
+
+def stud_point(kind, bbox, offset, width, base_offset):
+    """Plan: centre of the layer and of the length. Section: base of the layer."""
+    centre = offset + width / 2.0
+    if kind == "plan":
+        return DB.XYZ((bbox.Min.X + bbox.Max.X) / 2.0, bbox.Max.Y - centre, 0)
+    return DB.XYZ(bbox.Max.X - centre, bbox.Min.Y + base_offset, 0)
+
+
+def place_studs(doc, view, kind, bbox, layers, settings, cache, warnings):
+    """Place a stud detail item per mapped layer; returns the number placed."""
+    placed = 0
+    base_offset = mm_to_ft(settings["section_stud_base_offset_mm"])
+    for offset, width, entry in layers:
+        stud = entry.get("stud")
+        if not stud:
+            continue
+        symbols = find_stud_symbols(doc, stud["family"], cache, warnings)
+        symbol = (
+            match_stud_symbol(symbols, stud["type"], width * MM_PER_FOOT, warnings)
+            if symbols
+            else None
+        )
+        if symbol is None:
+            continue
+        if not symbol.IsActive:
+            symbol.Activate()
+            doc.Regenerate()
+        point = stud_point(kind, bbox, offset, width, base_offset)
+        instance = doc.Create.NewFamilyInstance(point, symbol, view)
+        if kind == "plan":
+            axis = DB.Line.CreateBound(point, point + DB.XYZ.BasisZ)
+            DB.ElementTransformUtils.RotateElement(
+                doc, instance.Id, axis, -math.pi / 2.0
+            )
+        try:
+            DB.DetailElementOrderUtils.BringToFront(doc, view, instance.Id)
+        except Exception:
+            pass
+        placed += 1
+    return placed
+
+
+def fill_page(doc, view, slots, wall_types, warnings, settings, layer_elements, seen):
+    """Retype, align, tag, link, insulate and stud one legend.
+
+    Returns (wall types placed, insulation layers drawn, studs placed). The template's reference
     batting line is always removed from the duplicate.
     """
     unused = List[DB.ElementId]()
@@ -440,21 +543,33 @@ def fill_page(doc, view, slots, wall_types, warnings, layer_elements, seen):
     lookup = dict((name.lower(), entry) for name, entry in layer_elements.items())
     placed = 0
     insulation_drawn = 0
+    studs_placed = 0
+    stud_cache = {}
     link_failed = False
     for slot, component, annotation, wall_type in assigned:
         try:
             align_to_slot(doc, view, component, slot)
-            insulation_drawn += draw_insulation(
-                doc,
-                view,
-                component,
-                wall_type,
-                slot.kind,
-                reference,
-                lookup,
-                warnings,
-                seen,
-            )
+            layers, total = get_mapped_layers(doc, wall_type, lookup, seen)
+            if layers:
+                bbox = component.get_BoundingBox(view)
+                thickness = (
+                    (bbox.Max.Y - bbox.Min.Y)
+                    if slot.kind == "plan"
+                    else (bbox.Max.X - bbox.Min.X)
+                )
+                if abs(thickness - total) > mm_to_ft(1.0):
+                    warnings.append(
+                        "{}: the component thickness differs from its layers; "
+                        "layer elements may be misplaced.".format(
+                            DB.Element.Name.__get__(wall_type)
+                        )
+                    )
+                insulation_drawn += draw_insulation(
+                    doc, view, component, slot.kind, bbox, layers, reference, warnings
+                )
+                studs_placed += place_studs(
+                    doc, view, slot.kind, bbox, layers, settings, stud_cache, warnings
+                )
             if annotation:
                 tag_annotation(annotation, component, warnings)
                 link_failed = (
@@ -474,4 +589,4 @@ def fill_page(doc, view, slots, wall_types, warnings, layer_elements, seen):
             "Some annotations have no {} parameter, so they are not linked "
             "and will use the closest component.".format(COMPONENT_ID_PARAM)
         )
-    return placed, insulation_drawn
+    return placed, insulation_drawn, studs_placed
