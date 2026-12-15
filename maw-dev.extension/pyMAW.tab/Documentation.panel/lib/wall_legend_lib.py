@@ -38,6 +38,10 @@ MOVE_TOLERANCE_FT = 1e-4
 def default_settings():
     return {
         "template_name": None,
+        "legend_name": "WALL TYPES",
+        "sheet_name": "Wall Types",
+        "first_sheet_number": "",
+        "viewport_box_margin_mm": 7.3,
         "sheet_origin_x_mm": 0.0,
         "sheet_origin_y_mm": 0.0,
         "section_stud_base_offset_mm": 0.0,

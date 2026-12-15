@@ -16,16 +16,15 @@ import traceback
 from pyrevit import script, forms
 from pyrevit import revit
 from pyrevit import DB
+from pyrevit.compat import get_elementid_value_func
 from rpw.ui import forms as rpw_forms
 
 # # ------------------- module imports -------------------
 import wall_legend_lib as lib
 
 logger = script.get_logger()
+get_id_value = get_elementid_value_func()
 
-LEGEND_NAME = "WALL TYPES"
-SHEET_NAME = "Wall Types"
-FIRST_SHEET_NUMBER = ""
 NO_TITLE_BLOCK_LABEL = "<No title block>"
 DEFAULT_VIEWPORT_LABEL = "<Default viewport type>"
 PREFERRED_VIEWPORT_TYPE = "No Title"
@@ -88,14 +87,20 @@ def default_title_block(options):
     return labels[0] if labels else NO_TITLE_BLOCK_LABEL
 
 
+def find_viewport_types(doc):
+    """Viewport types, found by category or family name as the category filter misses them."""
+    viewports_category = int(DB.BuiltInCategory.OST_Viewports)
+    return [
+        t
+        for t in DB.FilteredElementCollector(doc).OfClass(DB.ElementType)
+        if (t.Category and get_id_value(t.Category.Id) == viewports_category)
+        or t.FamilyName == "Viewport"
+    ]
+
+
 def get_viewport_type_options(doc):
     """Map viewport type names to ElementIds; the default label maps to invalid."""
-    types = (
-        DB.FilteredElementCollector(doc)
-        .OfCategory(DB.BuiltInCategory.OST_Viewports)
-        .WhereElementIsElementType()
-        .ToElements()
-    )
+    types = find_viewport_types(doc)
     options = {DEFAULT_VIEWPORT_LABEL: DB.ElementId.InvalidElementId}
     for viewport_type in types:
         options[DB.Element.Name.__get__(viewport_type)] = viewport_type.Id
@@ -113,12 +118,12 @@ def ask_parameters(doc, settings):
     )
     components = [
         rpw_forms.Label("Legend Name:"),
-        rpw_forms.TextBox("legend_name", Text=LEGEND_NAME),
+        rpw_forms.TextBox("legend_name", Text=settings["legend_name"]),
         rpw_forms.Separator(),
         rpw_forms.Label("First Sheet Number (blank = no sheets):"),
-        rpw_forms.TextBox("sheet_number", Text=FIRST_SHEET_NUMBER),
+        rpw_forms.TextBox("sheet_number", Text=settings["first_sheet_number"]),
         rpw_forms.Label("Sheet Name:"),
-        rpw_forms.TextBox("sheet_name", Text=SHEET_NAME),
+        rpw_forms.TextBox("sheet_name", Text=settings["sheet_name"]),
         rpw_forms.Label("Title Block:"),
         rpw_forms.ComboBox(
             "title_block",
@@ -139,9 +144,10 @@ def ask_parameters(doc, settings):
     if not form.values:
         return None
     try:
+        margin = float(settings["viewport_box_margin_mm"])
         corner = DB.XYZ(
-            lib.mm_to_ft(float(form.values["corner_x"])),
-            lib.mm_to_ft(float(form.values["corner_y"])),
+            lib.mm_to_ft(float(form.values["corner_x"]) - margin),
+            lib.mm_to_ft(float(form.values["corner_y"]) - margin),
             0,
         )
     except ValueError:
@@ -150,9 +156,9 @@ def ask_parameters(doc, settings):
     return {
         "corner": corner,
         "viewport_type_id": form.values["viewport_type"],
-        "legend_name": form.values["legend_name"].strip() or LEGEND_NAME,
+        "legend_name": form.values["legend_name"].strip() or settings["legend_name"],
         "sheet_number": form.values["sheet_number"].strip(),
-        "sheet_name": form.values["sheet_name"].strip() or SHEET_NAME,
+        "sheet_name": form.values["sheet_name"].strip() or settings["sheet_name"],
         "title_block_id": form.values["title_block"],
     }
 
@@ -237,7 +243,11 @@ def resolve_sheet_numbers(doc, first_number, count):
 
 
 def create_sheet_with_view(doc, view, number, name, params):
-    """Create a sheet and place the legend with its box's bottom left on the corner."""
+    """Create a sheet and place the legend with its box's bottom left on the corner.
+
+    Note: params["corner"] already allows for the margin between the viewport box
+    and the legend's contents.
+    """
     sheet = DB.ViewSheet.Create(doc, params["title_block_id"])
     sheet.SheetNumber = number
     sheet.Name = name
@@ -255,16 +265,18 @@ def create_sheet_with_view(doc, view, number, name, params):
     return sheet
 
 
-def report(legend_count, placed, sheet_count, warnings):
-    lines = [
-        "Legends created: {}".format(legend_count),
-        "Wall types placed: {}".format(placed),
-        "Sheets created: {}".format(sheet_count),
-    ]
-    if warnings:
-        lines.append("\nWARNINGS:")
-        lines.extend(sorted(set(warnings)))
-    forms.alert("\n".join(lines), title="Complete")
+def report(legend_count, placed, wall_type_count, sheet_count, warnings):
+    summary = "{} legends, {} of {} wall types placed, {} sheets".format(
+        legend_count, placed, wall_type_count, sheet_count
+    )
+    if warnings or placed != wall_type_count:
+        forms.alert(
+            "{}\n\nWARNINGS:\n{}".format(summary, "\n".join(sorted(set(warnings)))),
+            title="Wall Legends: Completed With Warnings",
+            warn_icon=True,
+        )
+    else:
+        forms.toast(summary, title="Wall Legends")
 
 
 def layout_walls_in_legend():
@@ -313,24 +325,29 @@ def layout_walls_in_legend():
     with revit.Transaction("Layout Wall Legends"):
         activate_symbol(doc, params["title_block_id"])
 
-        for index, page in enumerate(pages):
-            view = duplicate_legend(
-                template,
-                "{} {}".format(params["legend_name"], legend_suffixes[index]),
-                taken_view_names,
-            )
-            placed += lib.fill_page(doc, view, slots, page, warnings)
-
-            if sheet_numbers:
-                create_sheet_with_view(
-                    doc,
-                    view,
-                    sheet_numbers[index],
-                    page_name(params["sheet_name"], index, len(pages)),
-                    params,
+        with forms.ProgressBar(
+            title="Legend {value} of {max_value}", cancellable=False
+        ) as progress:
+            for index, page in enumerate(pages):
+                progress.update_progress(index, len(pages))
+                view = duplicate_legend(
+                    template,
+                    "{} {}".format(params["legend_name"], legend_suffixes[index]),
+                    taken_view_names,
                 )
+                placed += lib.fill_page(doc, view, slots, page, warnings)
 
-    report(len(pages), placed, len(sheet_numbers), warnings)
+                if sheet_numbers:
+                    create_sheet_with_view(
+                        doc,
+                        view,
+                        sheet_numbers[index],
+                        page_name(params["sheet_name"], index, len(pages)),
+                        params,
+                    )
+            progress.update_progress(len(pages), len(pages))
+
+    report(len(pages), placed, len(wall_types), len(sheet_numbers), warnings)
 
 
 if __name__ == "__main__":
