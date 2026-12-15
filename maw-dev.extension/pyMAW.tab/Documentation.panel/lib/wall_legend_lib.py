@@ -33,6 +33,7 @@ SETTINGS_GUID = "3e861186-b229-4b51-8162-b40110d97daa"
 TEMPLATE_PREFIX = "_TEMPLATE WALL LEGEND"
 MM_PER_FOOT = 304.8
 MOVE_TOLERANCE_FT = 1e-4
+BATTING_MARKER = "<Insulation Batting Lines>"
 
 
 def default_settings():
@@ -42,6 +43,7 @@ def default_settings():
         "sheet_name": "Wall Types",
         "first_sheet_number": "",
         "viewport_box_margin_mm": 7.3,
+        "draw_insulation": True,
         "sheet_origin_x_mm": 0.0,
         "sheet_origin_y_mm": 0.0,
         "section_stud_base_offset_mm": 0.0,
@@ -274,8 +276,88 @@ def align_to_slot(doc, view, component, slot):
         DB.ElementTransformUtils.MoveElement(doc, component.Id, offset)
 
 
-def fill_page(doc, view, slots, wall_types, warnings):
-    """Retype, align, tag and link one duplicated legend; returns the count placed."""
+def find_batting_reference(doc, view):
+    """The reference insulation batting line a template holds for copying, or None."""
+    for curve in DB.FilteredElementCollector(doc, view.Id).OfClass(DB.CurveElement):
+        if (
+            isinstance(curve, DB.DetailCurve)
+            and curve.CurveElementType == DB.CurveElementType.Insulation
+        ):
+            return curve
+    return None
+
+
+def get_insulation_layers(doc, wall_type, layer_lookup):
+    """Return (layers, total width) for a wall type.
+
+    Each layer is (offset from the exterior face, width, insulation setting) for
+    the layers whose material has an insulation entry in the mapping.
+    """
+    structure = wall_type.GetCompoundStructure()
+    if structure is None:
+        return [], 0.0
+    layers, offset = [], 0.0
+    for layer in structure.GetLayers():
+        material = doc.GetElement(layer.MaterialId)
+        entry = layer_lookup.get(material.Name.lower()) if material else None
+        if layer.Width > 0 and entry and entry.get("insulation"):
+            layers.append((offset, layer.Width, entry["insulation"]))
+        offset += layer.Width
+    return layers, offset
+
+
+def batting_line(kind, bbox, offset, width):
+    """Centre line of a layer: along the length, measured in from the exterior face."""
+    centre = offset + width / 2.0
+    if kind == "plan":
+        y = bbox.Max.Y - centre
+        return DB.Line.CreateBound(DB.XYZ(bbox.Min.X, y, 0), DB.XYZ(bbox.Max.X, y, 0))
+    x = bbox.Max.X - centre
+    return DB.Line.CreateBound(DB.XYZ(x, bbox.Min.Y, 0), DB.XYZ(x, bbox.Max.Y, 0))
+
+
+def draw_insulation(doc, view, component, wall_type, kind, reference, lookup, warnings):
+    """Copy the reference batting over each mapped layer; returns the number drawn."""
+    layers, total = get_insulation_layers(doc, wall_type, lookup)
+    if not layers:
+        return 0
+    if reference is None:
+        warnings.append("The template has no insulation batting line to copy.")
+        return 0
+    bbox = component.get_BoundingBox(view)
+    thickness = (
+        (bbox.Max.Y - bbox.Min.Y) if kind == "plan" else (bbox.Max.X - bbox.Min.X)
+    )
+    if abs(thickness - total) > mm_to_ft(1.0):
+        warnings.append(
+            "{}: the component thickness differs from its layers; insulation may "
+            "be misplaced.".format(DB.Element.Name.__get__(wall_type))
+        )
+    drawn = 0
+    for offset, width, setting in layers:
+        if setting != BATTING_MARKER:
+            warnings.append(
+                "Insulation '{}' is not supported yet; only {} is.".format(
+                    setting, BATTING_MARKER
+                )
+            )
+            continue
+        new_ids = DB.ElementTransformUtils.CopyElement(doc, reference.Id, DB.XYZ())
+        batting = doc.GetElement(new_ids[0])
+        batting.GeometryCurve = batting_line(kind, bbox, offset, width)
+        width_parameter = batting.get_Parameter(DB.BuiltInParameter.INSULATION_WIDTH)
+        if width_parameter and not width_parameter.IsReadOnly:
+            width_parameter.Set(width)
+        drawn += 1
+    return drawn
+
+
+def fill_page(doc, view, slots, wall_types, warnings, layer_elements):
+    """Retype, align, tag, link and insulate one legend.
+
+    Returns (wall types placed, insulation layers drawn). The template's reference
+    batting line is always removed from the duplicate.
+    """
     unused = List[DB.ElementId]()
     assigned = []
     remaining = list(wall_types)
@@ -295,11 +377,17 @@ def fill_page(doc, view, slots, wall_types, warnings):
         doc.Delete(unused)
     doc.Regenerate()
 
+    reference = find_batting_reference(doc, view)
+    lookup = dict((name.lower(), entry) for name, entry in layer_elements.items())
     placed = 0
+    insulation_drawn = 0
     link_failed = False
     for slot, component, annotation, wall_type in assigned:
         try:
             align_to_slot(doc, view, component, slot)
+            insulation_drawn += draw_insulation(
+                doc, view, component, wall_type, slot.kind, reference, lookup, warnings
+            )
             if annotation:
                 tag_annotation(annotation, component, warnings)
                 link_failed = (
@@ -312,9 +400,11 @@ def fill_page(doc, view, slots, wall_types, warnings):
                     DB.Element.Name.__get__(wall_type), error
                 )
             )
+    if reference is not None:
+        doc.Delete(reference.Id)
     if link_failed:
         warnings.append(
             "Some annotations have no {} parameter, so they are not linked "
             "and will use the closest component.".format(COMPONENT_ID_PARAM)
         )
-    return placed
+    return placed, insulation_drawn
