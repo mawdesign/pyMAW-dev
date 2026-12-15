@@ -37,6 +37,7 @@ MM_PER_FOOT = 304.8
 MOVE_TOLERANCE_FT = 1e-4
 BATTING_MARKER = "<Insulation Batting Lines>"
 STUD_DEPTH_TOLERANCE_MM = 5.0
+LINE_WIDTH_PARAMETERS = ("Insulation Width", "Width")
 DIMENSION_KEYS = ("dimension_layers", "dimension_core", "dimension_overall")
 
 
@@ -117,6 +118,17 @@ def validate_settings(settings):
             )
         if "insulation" in entry and not isinstance(entry["insulation"], basestring):
             problems.append(("'{}': insulation must be text.".format(name), name))
+        elif entry.get("insulation") and (
+            entry["insulation"] != BATTING_MARKER and ":" not in entry["insulation"]
+        ):
+            problems.append(
+                (
+                    "'{}': insulation must be {} or \"Family : Type\".".format(
+                        name, BATTING_MARKER
+                    ),
+                    name,
+                )
+            )
         stud = entry.get("stud")
         if "stud" in entry:
             if not isinstance(stud, dict) or not (
@@ -413,70 +425,104 @@ def batting_line(kind, bbox, offset, width):
     return DB.Line.CreateBound(DB.XYZ(x, bbox.Min.Y, 0), DB.XYZ(x, bbox.Max.Y, 0))
 
 
-def draw_insulation(
-    doc, kind, bbox, layers, reference, settings, warnings, batting_ids
-):
-    """Copy the reference batting over each insulation layer; returns the number drawn.
+def place_line_instance(doc, view, symbol, curve, width=None):
+    """Place a line-based detail instance; sets a Width parameter when it has one."""
+    if not symbol.IsActive:
+        symbol.Activate()
+        doc.Regenerate()
+    instance = doc.Create.NewFamilyInstance(curve, symbol, view)
+    if width is not None:
+        for name in LINE_WIDTH_PARAMETERS:
+            parameter = instance.LookupParameter(name)
+            if (
+                parameter
+                and not parameter.IsReadOnly
+                and parameter.StorageType == DB.StorageType.Double
+            ):
+                parameter.Set(width)
+                break
+    return instance
 
-    The batting is made `insulation_inset_mm` narrower than its layer so it does not
-    cover the layer boundary lines, and layers narrower than
-    `insulation_min_width_mm` are skipped.
+
+def get_line_symbol(doc, text, cache, warnings):
+    """find_line_symbol, remembered so each family is searched for once."""
+    key = text.lower()
+    if key not in cache:
+        cache[key] = find_line_symbol(doc, text, warnings)
+    return cache[key]
+
+
+def draw_insulation(
+    doc, view, kind, bbox, layers, reference, settings, warnings, batting_ids, cache
+):
+    """Draw insulation over each insulation layer; returns the number drawn.
+
+    "<Insulation Batting Lines>" copies the template's batting line. "Family : Type"
+    places a line-based detail family along the layer centre. Both are drawn
+    `insulation_inset_mm` narrower than the layer so they do not cover its boundary
+    lines, and layers narrower than `insulation_min_width_mm` are skipped.
     """
-    insulated = [layer for layer in layers if layer[2].get("insulation")]
-    if not insulated:
-        return 0
-    if reference is None:
-        warnings.append("The template has no insulation batting line to copy.")
-        return 0
     drawn = 0
     minimum = mm_to_ft(settings["insulation_min_width_mm"])
     inset = mm_to_ft(settings["insulation_inset_mm"])
-    for offset, width, entry in insulated:
-        if width < minimum:
+    for offset, width, entry in layers:
+        setting = entry.get("insulation")
+        if not setting or width < minimum:
             continue
-        if entry["insulation"] != BATTING_MARKER:
+        curve = batting_line(kind, bbox, offset, width)
+        if setting == BATTING_MARKER:
+            if reference is None:
+                warnings.append("The template has no insulation batting line to copy.")
+                continue
+            new_ids = DB.ElementTransformUtils.CopyElement(doc, reference.Id, DB.XYZ())
+            batting = doc.GetElement(new_ids[0])
+            batting.GeometryCurve = curve
+            width_parameter = batting.get_Parameter(
+                DB.BuiltInParameter.INSULATION_WIDTH
+            )
+            if width_parameter and not width_parameter.IsReadOnly:
+                width_parameter.Set(width - inset)
+            batting_ids.append(batting.Id)
+        elif ":" in setting:
+            symbol = get_line_symbol(doc, setting, cache, warnings)
+            if symbol is None:
+                continue
+            instance = place_line_instance(doc, view, symbol, curve, width - inset)
+            batting_ids.append(instance.Id)
+        else:
             warnings.append(
-                "Insulation '{}' is not supported yet; only {} is.".format(
-                    entry["insulation"], BATTING_MARKER
+                "Insulation '{}' must be {} or \"Family : Type\".".format(
+                    setting, BATTING_MARKER
                 )
             )
             continue
-        new_ids = DB.ElementTransformUtils.CopyElement(doc, reference.Id, DB.XYZ())
-        batting = doc.GetElement(new_ids[0])
-        batting.GeometryCurve = batting_line(kind, bbox, offset, width)
-        width_parameter = batting.get_Parameter(DB.BuiltInParameter.INSULATION_WIDTH)
-        if width_parameter and not width_parameter.IsReadOnly:
-            width_parameter.Set(width - inset)
-        batting_ids.append(batting.Id)
         drawn += 1
     return drawn
 
 
 def find_stud_symbols(doc, family_name, cache, warnings):
-    """Symbols of a Detail Item family as (name, symbol) pairs; [] with a warning."""
+    """Return ([(type name, symbol)], line based) for a Detail Item family.
+
+    The list is empty, with a warning, when the family is not loaded.
+    """
     key = family_name.lower()
     if key not in cache:
         symbols = []
+        line_based = False
         for symbol in DB.FilteredElementCollector(doc).OfClass(DB.FamilySymbol):
             family = symbol.Family
             if family.Name.lower() != key:
                 continue
-            if family.FamilyPlacementType == DB.FamilyPlacementType.CurveBasedDetail:
-                symbols = None
-                break
-            symbols.append((DB.Element.Name.__get__(symbol), symbol))
-        cache[key] = symbols
-        if symbols is None:
-            warnings.append(
-                "Stud family '{}' is line based, which is not supported yet.".format(
-                    family_name
-                )
+            line_based = (
+                family.FamilyPlacementType == DB.FamilyPlacementType.CurveBasedDetail
             )
-        elif not symbols:
+            symbols.append((DB.Element.Name.__get__(symbol), symbol))
+        if not symbols:
             warnings.append(
                 "Stud family '{}' is not loaded in the project.".format(family_name)
             )
-    return cache[key] or []
+        cache[key] = (symbols, line_based)
+    return cache[key]
 
 
 def match_stud_symbol(symbols, pattern, depth_mm, warnings):
@@ -522,13 +568,19 @@ def place_studs(doc, view, kind, bbox, layers, settings, cache, warnings, stud_i
         stud = entry.get("stud")
         if not stud:
             continue
-        symbols = find_stud_symbols(doc, stud["family"], cache, warnings)
+        symbols, line_based = find_stud_symbols(doc, stud["family"], cache, warnings)
         symbol = (
             match_stud_symbol(symbols, stud["type"], width * MM_PER_FOOT, warnings)
             if symbols
             else None
         )
         if symbol is None:
+            continue
+        if line_based:
+            instance = place_line_instance(
+                doc, view, symbol, batting_line(kind, bbox, offset, width)
+            )
+            stud_ids.append(instance.Id)
             continue
         if not symbol.IsActive:
             symbol.Activate()
@@ -722,6 +774,7 @@ def fill_page(
     batting_ids = []
     pending = []
     stud_cache = {}
+    line_cache = {}
     link_failed = False
     for slot, component, annotation, wall_type in assigned:
         try:
@@ -748,6 +801,7 @@ def fill_page(
             if layers:
                 insulation_drawn += draw_insulation(
                     doc,
+                    view,
                     slot.kind,
                     bbox,
                     layers,
@@ -755,6 +809,7 @@ def fill_page(
                     settings,
                     warnings,
                     batting_ids,
+                    line_cache,
                 )
                 place_studs(
                     doc,

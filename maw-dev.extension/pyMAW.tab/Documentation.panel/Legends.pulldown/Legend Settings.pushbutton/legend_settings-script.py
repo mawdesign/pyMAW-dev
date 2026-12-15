@@ -85,7 +85,10 @@ insulation
     brackets. Needs one reference batting line in the template legend, which
     is deleted from the generated legends. Do not map "Rigid Insulation"
     materials: they should not get batting.
-    Later: "Family : Type" will draw a line-based detail family.
+    "Family : Type" places a line-based detail family along the layer centre,
+    for other insulation such as polystyrene. If the instance has a writable
+    "Insulation Width" or "Width" parameter, it is set to the layer width less
+    insulation_inset_mm. Line-based insulation is sent to the back with batting.
 
 stud
     A detail item placed in each framing layer, over the insulation.
@@ -97,6 +100,8 @@ stud
              Steel / acoustic: "{depth}mm" (types 64mm, 76mm)
     In plan the stud is rotated 90 degrees clockwise and centred in the layer;
     in section it sits at the base of the component.
+    A line-based stud family is placed instead as a line along the layer centre,
+    the full length of the component, with no rotation and no width set.
 
 Suggested stud families
     Metal_Steel_Galvanised_Acoustic Studs_Insulated -> DI_Wall_Stud_Acoustic_WM

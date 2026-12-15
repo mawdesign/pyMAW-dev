@@ -328,7 +328,7 @@ def format_structure_template(struct, template, doc):
         else:
             layer_text = re.sub(r"\[(.*?)\]", r"\1", layer_text)
 
-        def replace_brace(match):
+        def replace_brace(match, layer=layer, i=i):
             inner = match.group(1)
             # Split by colons that are not escaped
             parts = re.split(r"(?<!\\):", inner)
