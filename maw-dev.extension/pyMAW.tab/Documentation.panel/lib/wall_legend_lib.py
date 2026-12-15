@@ -69,7 +69,11 @@ def load_settings():
     try:
         settings.update(json.loads(parameter.AsString()))
     except ValueError:
-        logger.warning("Saved wall legend settings are invalid; using defaults.")
+        forms.alert(
+            "The {} parameter does not hold valid JSON, so default settings are "
+            "used.".format(SETTINGS_PARAM),
+            warn_icon=True,
+        )
     return settings
 
 
@@ -276,6 +280,24 @@ def align_to_slot(doc, view, component, slot):
         DB.ElementTransformUtils.MoveElement(doc, component.Id, offset)
 
 
+def explain_no_insulation(layer_elements, materials_seen):
+    """Why nothing was drawn: no mapping, or no mapped material among the layers."""
+    mapped = sorted(
+        name for name, entry in layer_elements.items() if entry.get("insulation")
+    )
+    if not mapped:
+        return (
+            "No insulation was drawn: there are no insulation entries in "
+            "layer_elements in the {} parameter.".format(SETTINGS_PARAM)
+        )
+    return (
+        "No insulation was drawn: none of the mapped materials ({}) matched a layer "
+        "material in the placed wall types ({}).".format(
+            "; ".join(mapped[:10]), "; ".join(sorted(materials_seen)[:20])
+        )
+    )
+
+
 def find_batting_reference(doc, view):
     """The reference insulation batting line a template holds for copying, or None."""
     for curve in DB.FilteredElementCollector(doc, view.Id).OfClass(DB.CurveElement):
@@ -287,11 +309,12 @@ def find_batting_reference(doc, view):
     return None
 
 
-def get_insulation_layers(doc, wall_type, layer_lookup):
+def get_insulation_layers(doc, wall_type, layer_lookup, materials_seen):
     """Return (layers, total width) for a wall type.
 
     Each layer is (offset from the exterior face, width, insulation setting) for
-    the layers whose material has an insulation entry in the mapping.
+    the layers whose material has an insulation entry in the mapping. Material
+    names of every layer are added to `materials_seen`.
     """
     structure = wall_type.GetCompoundStructure()
     if structure is None:
@@ -300,6 +323,8 @@ def get_insulation_layers(doc, wall_type, layer_lookup):
     for layer in structure.GetLayers():
         material = doc.GetElement(layer.MaterialId)
         entry = layer_lookup.get(material.Name.lower()) if material else None
+        if material and layer.Width > 0:
+            materials_seen.add(material.Name)
         if layer.Width > 0 and entry and entry.get("insulation"):
             layers.append((offset, layer.Width, entry["insulation"]))
         offset += layer.Width
@@ -316,9 +341,11 @@ def batting_line(kind, bbox, offset, width):
     return DB.Line.CreateBound(DB.XYZ(x, bbox.Min.Y, 0), DB.XYZ(x, bbox.Max.Y, 0))
 
 
-def draw_insulation(doc, view, component, wall_type, kind, reference, lookup, warnings):
+def draw_insulation(
+    doc, view, component, wall_type, kind, reference, lookup, warnings, seen
+):
     """Copy the reference batting over each mapped layer; returns the number drawn."""
-    layers, total = get_insulation_layers(doc, wall_type, lookup)
+    layers, total = get_insulation_layers(doc, wall_type, lookup, seen)
     if not layers:
         return 0
     if reference is None:
@@ -352,7 +379,7 @@ def draw_insulation(doc, view, component, wall_type, kind, reference, lookup, wa
     return drawn
 
 
-def fill_page(doc, view, slots, wall_types, warnings, layer_elements):
+def fill_page(doc, view, slots, wall_types, warnings, layer_elements, seen):
     """Retype, align, tag, link and insulate one legend.
 
     Returns (wall types placed, insulation layers drawn). The template's reference
@@ -386,7 +413,15 @@ def fill_page(doc, view, slots, wall_types, warnings, layer_elements):
         try:
             align_to_slot(doc, view, component, slot)
             insulation_drawn += draw_insulation(
-                doc, view, component, wall_type, slot.kind, reference, lookup, warnings
+                doc,
+                view,
+                component,
+                wall_type,
+                slot.kind,
+                reference,
+                lookup,
+                warnings,
+                seen,
             )
             if annotation:
                 tag_annotation(annotation, component, warnings)

@@ -332,6 +332,7 @@ def layout_walls_in_legend():
     )
     placed = 0
     insulation = 0
+    materials_seen = set()
     layer_elements = settings["layer_elements"] if params["draw_insulation"] else {}
 
     with revit.Transaction("Layout Wall Legends"):
@@ -348,7 +349,7 @@ def layout_walls_in_legend():
                     taken_view_names,
                 )
                 page_placed, page_insulation = lib.fill_page(
-                    doc, view, slots, page, warnings, layer_elements
+                    doc, view, slots, page, warnings, layer_elements, materials_seen
                 )
                 placed += page_placed
                 insulation += page_insulation
@@ -362,6 +363,9 @@ def layout_walls_in_legend():
                         params,
                     )
             progress.update_progress(len(pages), len(pages))
+
+    if params["draw_insulation"] and not insulation:
+        warnings.append(lib.explain_no_insulation(layer_elements, materials_seen))
 
     if params["draw_insulation"] != settings["draw_insulation"]:
         settings["draw_insulation"] = params["draw_insulation"]
