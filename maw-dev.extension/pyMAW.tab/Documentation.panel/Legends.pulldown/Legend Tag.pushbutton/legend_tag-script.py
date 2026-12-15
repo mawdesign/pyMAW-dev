@@ -18,6 +18,7 @@ from Autodesk.Revit.UI.Selection import ISelectionFilter
 
 # # ------------------- module imports -------------------
 from legend_tag_lib import (
+    icon_path,
     get_id_value,
     get_linked_component,
     get_location,
@@ -136,6 +137,7 @@ def main():
         forms.toast(
             "Successfully processed {} Generic Annotations!".format(tagged_count),
             title="Legend Tagger",
+            icon=icon_path(__file__),
         )
 
 

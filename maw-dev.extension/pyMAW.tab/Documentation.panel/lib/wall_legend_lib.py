@@ -37,6 +37,7 @@ MM_PER_FOOT = 304.8
 MOVE_TOLERANCE_FT = 1e-4
 BATTING_MARKER = "<Insulation Batting Lines>"
 STUD_DEPTH_TOLERANCE_MM = 5.0
+DIMENSION_KEYS = ("dimension_layers", "dimension_core", "dimension_overall")
 
 
 def default_settings():
@@ -50,6 +51,14 @@ def default_settings():
         "sheet_origin_x_mm": 0.0,
         "sheet_origin_y_mm": 0.0,
         "place_studs": True,
+        "title_block_type": None,
+        "viewport_type": None,
+        "snap_line": "DI__Generic_Line_WM : Invisible",
+        "dimension_layers": False,
+        "dimension_core": False,
+        "dimension_overall": False,
+        "dimension_offset_mm": 10.0,
+        "dimension_spacing_mm": 7.0,
         "section_stud_base_offset_mm": 0.0,
         "layer_elements": {},
     }
@@ -86,6 +95,9 @@ def validate_settings(settings):
     if not isinstance(settings, dict):
         return ["The settings must be a JSON object {...}."]
     problems = []
+    snap_line = settings.get("snap_line")
+    if snap_line and ":" not in snap_line:
+        problems.append('snap_line must be "Family : Type".')
     entries = settings.get("layer_elements", {})
     if not isinstance(entries, dict):
         return ["layer_elements must be an object {...}."]
@@ -480,9 +492,9 @@ def stud_point(kind, bbox, offset, width, base_offset):
     return DB.XYZ(bbox.Max.X - centre, bbox.Min.Y + base_offset, 0)
 
 
-def place_studs(doc, view, kind, bbox, layers, settings, cache, warnings):
+def place_studs(doc, view, kind, bbox, layers, settings, cache, warnings, stud_ids):
     """Place a stud detail item per mapped layer; returns the number placed."""
-    placed = 0
+    start = len(stud_ids)
     base_offset = mm_to_ft(settings["section_stud_base_offset_mm"])
     for offset, width, entry in layers:
         stud = entry.get("stud")
@@ -506,18 +518,156 @@ def place_studs(doc, view, kind, bbox, layers, settings, cache, warnings):
             DB.ElementTransformUtils.RotateElement(
                 doc, instance.Id, axis, -math.pi / 2.0
             )
-        try:
-            DB.DetailElementOrderUtils.BringToFront(doc, view, instance.Id)
-        except Exception:
-            pass
-        placed += 1
-    return placed
+        stud_ids.append(instance.Id)
+    return len(stud_ids) - start
 
 
-def fill_page(doc, view, slots, wall_types, warnings, settings, layer_elements, seen):
-    """Retype, align, tag, link, insulate and stud one legend.
+def find_line_symbol(doc, snap_line, warnings):
+    """The line-based detail symbol named "Family : Type", or None with a warning."""
+    family_name, _, type_name = snap_line.partition(":")
+    family_name, type_name = family_name.strip().lower(), type_name.strip().lower()
+    for symbol in DB.FilteredElementCollector(doc).OfClass(DB.FamilySymbol):
+        if (
+            symbol.Family.Name.lower() == family_name
+            and DB.Element.Name.__get__(symbol).lower() == type_name
+        ):
+            if symbol.Family.FamilyPlacementType != (
+                DB.FamilyPlacementType.CurveBasedDetail
+            ):
+                warnings.append("'{}' is not a line-based family.".format(snap_line))
+                return None
+            return symbol
+    warnings.append("Snap line '{}' is not loaded in the project.".format(snap_line))
+    return None
 
-    Returns (wall types placed, insulation layers drawn, studs placed). The template's reference
+
+def get_boundaries(wall_type):
+    """Return (all layer boundary offsets, core boundary offsets, total width).
+
+    Offsets are measured from the exterior face. Core offsets are empty when the
+    wall type has no core.
+    """
+    structure = wall_type.GetCompoundStructure()
+    if structure is None:
+        return [], [], 0.0
+    widths = [layer.Width for layer in structure.GetLayers()]
+    running = [0.0]
+    for width in widths:
+        running.append(running[-1] + width)
+    boundaries = []
+    for offset in running:
+        if not boundaries or offset - boundaries[-1] > MOVE_TOLERANCE_FT:
+            boundaries.append(offset)
+    first = structure.GetFirstCoreLayerIndex()
+    last = structure.GetLastCoreLayerIndex()
+    core = []
+    if 0 <= first <= last < len(widths):
+        core = [running[first], running[last + 1]]
+    return boundaries, core, running[-1]
+
+
+def dimension_rows(boundaries, core, total, settings):
+    """Offset lists to dimension, innermost row first."""
+    rows = []
+    if settings["dimension_layers"]:
+        rows.append(boundaries)
+    if settings["dimension_core"] and core:
+        rows.append(core)
+    if settings["dimension_overall"]:
+        rows.append([0.0, total])
+    return [row for row in rows if len(row) > 1]
+
+
+def snap_curve(kind, bbox, offset):
+    if kind == "plan":
+        y = bbox.Max.Y - offset
+        return DB.Line.CreateBound(DB.XYZ(bbox.Min.X, y, 0), DB.XYZ(bbox.Max.X, y, 0))
+    x = bbox.Max.X - offset
+    return DB.Line.CreateBound(DB.XYZ(x, bbox.Min.Y, 0), DB.XYZ(x, bbox.Max.Y, 0))
+
+
+def place_snap_lines(doc, view, kind, bbox, rows, symbol):
+    """Place one snap line per distinct offset; returns {offset key: instance}."""
+    if not symbol.IsActive:
+        symbol.Activate()
+        doc.Regenerate()
+    lines = {}
+    for row in rows:
+        for offset in row:
+            key = round(offset, 6)
+            if key not in lines:
+                lines[key] = doc.Create.NewFamilyInstance(
+                    snap_curve(kind, bbox, offset), symbol, view
+                )
+    return lines
+
+
+def get_line_reference(view, instance):
+    """The reference of a snap line instance, or None."""
+    for reference_type in (
+        DB.FamilyInstanceReferenceType.StrongReference,
+        DB.FamilyInstanceReferenceType.WeakReference,
+    ):
+        references = instance.GetReferences(reference_type)
+        if references.Count:
+            return references[0]
+    options = DB.Options()
+    options.ComputeReferences = True
+    options.View = view
+    for geometry in instance.get_Geometry(options):
+        if isinstance(geometry, DB.GeometryInstance):
+            for part in geometry.GetInstanceGeometry():
+                if isinstance(part, DB.Curve) and part.Reference:
+                    return part.Reference
+        elif isinstance(geometry, DB.Curve) and geometry.Reference:
+            return geometry.Reference
+    return None
+
+
+def create_dimensions(doc, view, kind, bbox, rows, lines, settings, warnings):
+    """Dimension each row of snap lines, stacking rows outward; returns the count."""
+    count = 0
+    scale = float(view.Scale)
+    for index, row in enumerate(rows):
+        references = DB.ReferenceArray()
+        for offset in row:
+            reference = get_line_reference(view, lines[round(offset, 6)])
+            if reference is None:
+                warnings.append(
+                    "The snap line family has no reference line, so nothing can "
+                    "be dimensioned to it."
+                )
+                return count
+            references.Append(reference)
+        distance = (
+            mm_to_ft(
+                settings["dimension_offset_mm"]
+                + index * settings["dimension_spacing_mm"]
+            )
+            * scale
+        )
+        if kind == "plan":
+            x = bbox.Max.X + distance
+            line = DB.Line.CreateBound(
+                DB.XYZ(x, bbox.Max.Y - row[0], 0), DB.XYZ(x, bbox.Max.Y - row[-1], 0)
+            )
+        else:
+            y = bbox.Max.Y + distance
+            line = DB.Line.CreateBound(
+                DB.XYZ(bbox.Max.X - row[0], y, 0), DB.XYZ(bbox.Max.X - row[-1], y, 0)
+            )
+        doc.Create.NewDimension(view, line, references)
+        count += 1
+    return count
+
+
+def fill_page(
+    doc, view, slots, wall_types, warnings, settings, layer_elements, seen, step
+):
+    """Retype, align, tag, link, insulate, stud and dimension one legend.
+
+    Returns (wall types placed, insulation layers drawn, studs placed, dimensions
+    created). `step` is called after each wall type. The template's reference
     batting line is always removed from the duplicate.
     """
     unused = List[DB.ElementId]()
@@ -541,16 +691,24 @@ def fill_page(doc, view, slots, wall_types, warnings, settings, layer_elements, 
 
     reference = find_batting_reference(doc, view)
     lookup = dict((name.lower(), entry) for name, entry in layer_elements.items())
+    snap_symbol = None
+    if any(settings[key] for key in DIMENSION_KEYS):
+        snap_symbol = find_line_symbol(doc, settings["snap_line"], warnings)
     placed = 0
     insulation_drawn = 0
-    studs_placed = 0
+    stud_ids = []
+    pending = []
     stud_cache = {}
     link_failed = False
     for slot, component, annotation, wall_type in assigned:
         try:
             align_to_slot(doc, view, component, slot)
-            layers, total = get_mapped_layers(doc, wall_type, lookup, seen)
-            if layers:
+            layers, _ = get_mapped_layers(doc, wall_type, lookup, seen)
+            boundaries, core, total = get_boundaries(wall_type)
+            rows = []
+            if snap_symbol:
+                rows = dimension_rows(boundaries, core, total, settings)
+            if layers or rows:
                 bbox = component.get_BoundingBox(view)
                 thickness = (
                     (bbox.Max.Y - bbox.Min.Y)
@@ -564,12 +722,24 @@ def fill_page(doc, view, slots, wall_types, warnings, settings, layer_elements, 
                             DB.Element.Name.__get__(wall_type)
                         )
                     )
+            if layers:
                 insulation_drawn += draw_insulation(
                     doc, view, component, slot.kind, bbox, layers, reference, warnings
                 )
-                studs_placed += place_studs(
-                    doc, view, slot.kind, bbox, layers, settings, stud_cache, warnings
+                place_studs(
+                    doc,
+                    view,
+                    slot.kind,
+                    bbox,
+                    layers,
+                    settings,
+                    stud_cache,
+                    warnings,
+                    stud_ids,
                 )
+            if rows:
+                lines = place_snap_lines(doc, view, slot.kind, bbox, rows, snap_symbol)
+                pending.append((slot.kind, bbox, rows, lines))
             if annotation:
                 tag_annotation(annotation, component, warnings)
                 link_failed = (
@@ -582,11 +752,25 @@ def fill_page(doc, view, slots, wall_types, warnings, settings, layer_elements, 
                     DB.Element.Name.__get__(wall_type), error
                 )
             )
+        step()
     if reference is not None:
         doc.Delete(reference.Id)
+    if stud_ids:
+        doc.Regenerate()
+        DB.DetailElementOrderUtils.BringToFront(doc, view, List[DB.ElementId](stud_ids))
+    dimensions = 0
+    if pending:
+        doc.Regenerate()
+        for kind, bbox, rows, lines in pending:
+            try:
+                dimensions += create_dimensions(
+                    doc, view, kind, bbox, rows, lines, settings, warnings
+                )
+            except Exception as error:
+                warnings.append("A dimension could not be created: {}".format(error))
     if link_failed:
         warnings.append(
             "Some annotations have no {} parameter, so they are not linked "
             "and will use the closest component.".format(COMPONENT_ID_PARAM)
         )
-    return placed, insulation_drawn, studs_placed
+    return placed, insulation_drawn, len(stud_ids), dimensions

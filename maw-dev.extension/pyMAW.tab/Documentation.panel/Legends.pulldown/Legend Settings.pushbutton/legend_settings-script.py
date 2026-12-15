@@ -16,6 +16,7 @@ from pyrevit import revit, DB, forms, script
 
 # # ------------------- module imports -------------------
 import wall_legend_lib as lib
+from legend_tag_lib import icon_path
 
 HELP_TEXT = """\
 WALL LEGEND SETTINGS - REFERENCE
@@ -41,6 +42,16 @@ draw_insulation            true / false. Remembers the last "Draw insulation
                            batting" tick box.
 sheet_origin_x_mm          Sheet position of the legend's bottom-left corner,
 sheet_origin_y_mm          in mm. Remembers the last form values.
+title_block_type           Last title block chosen on the form (its "Family: Type"
+viewport_type              label) and last viewport type, used as the defaults.
+snap_line                  Line-based detail "Family : Type" with a single invisible
+                           line, placed at each layer boundary so dimensions can
+                           snap to it. Default "DI__Generic_Line_WM : Invisible".
+dimension_layers           true / false. Dimension every layer boundary, the core,
+dimension_core             and the overall thickness. Remembers the form's tick
+dimension_overall          boxes. Rows stack outward in that order.
+dimension_offset_mm        Distance (sheet mm) from the component to the first
+dimension_spacing_mm       dimension row, and between rows.
 place_studs                true / false. Remembers the last "Place studs" tick box.
 section_stud_base_offset_mm
                            Extra distance, in mm, a stud sits above the base of
@@ -187,7 +198,11 @@ def edit_legend_settings():
     window = SettingsWindow(xaml_path, lib.load_settings(), material_names(doc))
     window.show_dialog()
     if window.saved and lib.save_settings(window.settings):
-        forms.toast("Wall legend settings saved.", title="Legend Settings")
+        forms.toast(
+            "Wall legend settings saved.",
+            title="Legend Settings",
+            icon=icon_path(__file__),
+        )
 
 
 if __name__ == "__main__":

@@ -30,6 +30,12 @@ COMPONENT_ID_PARAM = "LEGEND_COMPONENT_ID"
 COMPONENT_ID_GUID = "be69c29f-2cc2-46b3-89eb-01411f623284"
 
 
+def icon_path(script_file):
+    """The icon.png beside a pushbutton script, or None."""
+    path = op.join(op.dirname(script_file), "icon.png")
+    return path if op.exists(path) else None
+
+
 def find_parameter(element, name, guid):
     return element.get_Parameter(Guid(guid)) or element.LookupParameter(name)
 

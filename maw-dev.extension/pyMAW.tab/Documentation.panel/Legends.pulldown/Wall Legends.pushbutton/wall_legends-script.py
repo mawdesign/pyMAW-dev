@@ -21,6 +21,7 @@ from rpw.ui import forms as rpw_forms
 
 # # ------------------- module imports -------------------
 import wall_legend_lib as lib
+from legend_tag_lib import icon_path
 
 logger = script.get_logger()
 get_id_value = get_elementid_value_func()
@@ -28,6 +29,15 @@ get_id_value = get_elementid_value_func()
 NO_TITLE_BLOCK_LABEL = "<No title block>"
 DEFAULT_VIEWPORT_LABEL = "<Default viewport type>"
 PREFERRED_VIEWPORT_TYPE = "No Title"
+SAVED_KEYS = (
+    "draw_insulation",
+    "place_studs",
+    "dimension_layers",
+    "dimension_core",
+    "dimension_overall",
+    "title_block_type",
+    "viewport_type",
+)
 
 
 class WallTypeChoice(object):
@@ -82,7 +92,16 @@ def get_title_block_options(doc):
     return options
 
 
-def default_title_block(options):
+def label_for(options, value):
+    for label, option in options.items():
+        if option == value:
+            return label
+    return None
+
+
+def default_title_block(options, saved):
+    if saved in options:
+        return saved
     labels = sorted(label for label in options if label != NO_TITLE_BLOCK_LABEL)
     return labels[0] if labels else NO_TITLE_BLOCK_LABEL
 
@@ -111,11 +130,11 @@ def ask_parameters(doc, settings):
     """Show the legend and sheet form; return values or None."""
     title_block_options = get_title_block_options(doc)
     viewport_options = get_viewport_type_options(doc)
-    viewport_default = (
-        PREFERRED_VIEWPORT_TYPE
-        if PREFERRED_VIEWPORT_TYPE in viewport_options
-        else DEFAULT_VIEWPORT_LABEL
-    )
+    viewport_default = DEFAULT_VIEWPORT_LABEL
+    for candidate in (settings["viewport_type"], PREFERRED_VIEWPORT_TYPE):
+        if candidate in viewport_options:
+            viewport_default = candidate
+            break
     components = [
         rpw_forms.Label("Legend Name:"),
         rpw_forms.TextBox("legend_name", Text=settings["legend_name"]),
@@ -128,7 +147,9 @@ def ask_parameters(doc, settings):
         rpw_forms.ComboBox(
             "title_block",
             title_block_options,
-            default=default_title_block(title_block_options),
+            default=default_title_block(
+                title_block_options, settings["title_block_type"]
+            ),
         ),
         rpw_forms.Label("Viewport Type:"),
         rpw_forms.ComboBox("viewport_type", viewport_options, default=viewport_default),
@@ -144,6 +165,19 @@ def ask_parameters(doc, settings):
         ),
         rpw_forms.CheckBox(
             "place_studs", "Place studs", default=settings["place_studs"]
+        ),
+        rpw_forms.CheckBox(
+            "dimension_layers",
+            "Dimension all layers",
+            default=settings["dimension_layers"],
+        ),
+        rpw_forms.CheckBox(
+            "dimension_core", "Dimension core", default=settings["dimension_core"]
+        ),
+        rpw_forms.CheckBox(
+            "dimension_overall",
+            "Dimension overall thickness",
+            default=settings["dimension_overall"],
         ),
         rpw_forms.Button("Continue"),
     ]
@@ -166,6 +200,11 @@ def ask_parameters(doc, settings):
         "corner": corner,
         "draw_insulation": form.values["draw_insulation"],
         "place_studs": form.values["place_studs"],
+        "dimension_layers": form.values["dimension_layers"],
+        "dimension_core": form.values["dimension_core"],
+        "dimension_overall": form.values["dimension_overall"],
+        "title_block_type": label_for(title_block_options, form.values["title_block"]),
+        "viewport_type": label_for(viewport_options, form.values["viewport_type"]),
         "viewport_type_id": form.values["viewport_type"],
         "legend_name": form.values["legend_name"].strip() or settings["legend_name"],
         "sheet_number": form.values["sheet_number"].strip(),
@@ -277,12 +316,25 @@ def create_sheet_with_view(doc, view, number, name, params):
 
 
 def report(
-    legend_count, placed, wall_type_count, sheet_count, insulation, studs, warnings
+    legend_count,
+    placed,
+    wall_type_count,
+    sheet_count,
+    insulation,
+    studs,
+    dimensions,
+    warnings,
 ):
     summary = (
         "{} legends, {} of {} wall types placed, {} insulation layers, "
-        "{} studs, {} sheets".format(
-            legend_count, placed, wall_type_count, insulation, studs, sheet_count
+        "{} studs, {} dimensions, {} sheets".format(
+            legend_count,
+            placed,
+            wall_type_count,
+            insulation,
+            studs,
+            dimensions,
+            sheet_count,
         )
     )
     if warnings or placed != wall_type_count:
@@ -292,7 +344,7 @@ def report(
             warn_icon=True,
         )
     else:
-        forms.toast(summary, title="Wall Legends")
+        forms.toast(summary, title="Wall Legends", icon=icon_path(__file__))
 
 
 def layout_walls_in_legend():
@@ -322,6 +374,12 @@ def layout_walls_in_legend():
     if not params:
         return
 
+    changed = False
+    for key in SAVED_KEYS:
+        if params[key] != settings[key]:
+            settings[key] = params[key]
+            changed = True
+
     pages = [wall_types[i : i + capacity] for i in range(0, len(wall_types), capacity)]
 
     sheet_numbers = []
@@ -339,6 +397,8 @@ def layout_walls_in_legend():
     placed = 0
     insulation = 0
     studs = 0
+    dimensions = 0
+    progress_steps = [0]
     materials_seen = set()
     layer_elements = lib.filter_layer_elements(
         settings["layer_elements"], params["draw_insulation"], params["place_studs"]
@@ -347,29 +407,39 @@ def layout_walls_in_legend():
     with revit.Transaction("Layout Wall Legends"):
         activate_symbol(doc, params["title_block_id"])
 
+        total_steps = len(wall_types) + len(sheet_numbers)
+
         with forms.ProgressBar(
-            title="Legend {value} of {max_value}", cancellable=False
+            title="Step {value} of {max_value}", cancellable=False
         ) as progress:
+
+            def advance():
+                progress_steps[0] += 1
+                progress.update_progress(progress_steps[0], total_steps)
+
             for index, page in enumerate(pages):
-                progress.update_progress(index, len(pages))
                 view = duplicate_legend(
                     template,
                     "{} {}".format(params["legend_name"], legend_suffixes[index]),
                     taken_view_names,
                 )
-                page_placed, page_insulation, page_studs = lib.fill_page(
-                    doc,
-                    view,
-                    slots,
-                    page,
-                    warnings,
-                    settings,
-                    layer_elements,
-                    materials_seen,
+                page_placed, page_insulation, page_studs, page_dimensions = (
+                    lib.fill_page(
+                        doc,
+                        view,
+                        slots,
+                        page,
+                        warnings,
+                        settings,
+                        layer_elements,
+                        materials_seen,
+                        advance,
+                    )
                 )
                 placed += page_placed
                 insulation += page_insulation
                 studs += page_studs
+                dimensions += page_dimensions
 
                 if sheet_numbers:
                     create_sheet_with_view(
@@ -379,16 +449,11 @@ def layout_walls_in_legend():
                         page_name(params["sheet_name"], index, len(pages)),
                         params,
                     )
-            progress.update_progress(len(pages), len(pages))
+                    advance()
 
     if params["draw_insulation"] and not insulation:
         warnings.append(lib.explain_no_insulation(layer_elements, materials_seen))
 
-    changed = False
-    for key in ("draw_insulation", "place_studs"):
-        if params[key] != settings[key]:
-            settings[key] = params[key]
-            changed = True
     if changed:
         lib.save_settings(settings)
 
@@ -399,6 +464,7 @@ def layout_walls_in_legend():
         len(sheet_numbers),
         insulation,
         studs,
+        dimensions,
         warnings,
     )
 
