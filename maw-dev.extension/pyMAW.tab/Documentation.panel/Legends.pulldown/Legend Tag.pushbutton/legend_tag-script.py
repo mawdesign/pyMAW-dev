@@ -18,10 +18,10 @@ from Autodesk.Revit.UI.Selection import ISelectionFilter
 
 # # ------------------- module imports -------------------
 from legend_tag_lib import (
-    ensure_component_id_parameter,
     get_id_value,
     get_linked_component,
     get_location,
+    offer_component_id_parameter,
     set_component_link,
     tag_annotation,
 )
@@ -88,7 +88,7 @@ def main():
             exitscript=True,
         )
 
-    ensure_component_id_parameter()
+    offer_component_id_parameter(annos)
 
     tagged_count = 0
     unlinked_count = 0
@@ -116,8 +116,8 @@ def main():
         )
     if unwritable_count:
         messages.append(
-            "The LEGEND_COMPONENT_ID parameter could not be written on {} "
-            "annotations.".format(unwritable_count)
+            "{} annotations have no LEGEND_COMPONENT_ID parameter, so they are not "
+            "linked.".format(unwritable_count)
         )
     if warnings:
         messages.append(

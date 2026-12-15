@@ -21,6 +21,7 @@ from legend_tag_lib import (
     find_parameter,
     get_id_value,
     get_linked_component_id,
+    offer_component_id_parameter,
     set_component_link,
     tag_annotation,
 )
@@ -49,12 +50,7 @@ def mm_to_ft(mm):
 
 
 def ensure_wall_legend_parameters():
-    ensure_parameters(
-        [
-            (SETTINGS_PARAM, DB.BuiltInCategory.OST_ProjectInformation),
-            (COMPONENT_ID_PARAM, DB.BuiltInCategory.OST_GenericAnnotation),
-        ]
-    )
+    ensure_parameters([(SETTINGS_PARAM, DB.BuiltInCategory.OST_ProjectInformation)])
 
 
 def load_settings():
@@ -132,6 +128,11 @@ def collect_in_view(doc, view, category):
         .OfCategory(category)
         .WhereElementIsNotElementType()
     )
+
+
+def offer_template_link_parameter(doc, view):
+    annotations = collect_in_view(doc, view, DB.BuiltInCategory.OST_GenericAnnotation)
+    return offer_component_id_parameter(annotations)
 
 
 def get_element_point(view, element):
@@ -309,8 +310,7 @@ def fill_page(doc, view, slots, wall_types, warnings):
             )
     if link_failed:
         warnings.append(
-            "{} could not be written; annotations are not linked.".format(
-                COMPONENT_ID_PARAM
-            )
+            "Some annotations have no {} parameter, so they are not linked "
+            "and will use the closest component.".format(COMPONENT_ID_PARAM)
         )
     return placed

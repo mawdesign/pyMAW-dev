@@ -15,7 +15,7 @@ import re
 import os.path as op
 
 # # ------------------ pyRevit Imports -------------------
-from pyrevit import revit, DB, script, HOST_APP
+from pyrevit import revit, DB, forms, script, HOST_APP
 from pyrevit.compat import get_elementid_value_func
 
 from System import Guid, Int64
@@ -75,10 +75,6 @@ def ensure_parameters(required):
         app.SharedParametersFilename = previous_file
 
 
-def ensure_component_id_parameter():
-    ensure_parameters([(COMPONENT_ID_PARAM, DB.BuiltInCategory.OST_GenericAnnotation)])
-
-
 def make_element_id(value):
     """Builds an ElementId from a Python int.
 
@@ -112,6 +108,90 @@ def get_linked_component(annotation):
     ):
         return element
     return None
+
+
+class OverwriteFamilyOptions(DB.IFamilyLoadOptions):
+    """Load options that replace the family already in the project.
+
+    Note: the out parameters keep their defaults, which keep the project's
+    existing type values and load the family rather than a shared copy.
+    """
+
+    def OnFamilyFound(self, familyInUse, overwriteParameterValues):
+        return True
+
+    def OnSharedFamilyFound(
+        self, sharedFamily, familyInUse, source, overwriteParameterValues
+    ):
+        return True
+
+
+def add_component_id_parameter(family):
+    """Add LEGEND_COMPONENT_ID to a family and reload it without saving to disk."""
+    app = HOST_APP.app
+    previous_file = app.SharedParametersFilename
+    family_doc = doc.EditFamily(family)
+    try:
+        manager = family_doc.FamilyManager
+        if manager.get_Parameter(COMPONENT_ID_PARAM) is None:
+            app.SharedParametersFilename = PARAMETER_FILE
+            definitions = [
+                d
+                for group in app.OpenSharedParameterFile().Groups
+                for d in group.Definitions
+                if d.Name == COMPONENT_ID_PARAM
+            ]
+            if not definitions:
+                raise Exception(
+                    "{} is not in the parameter file.".format(COMPONENT_ID_PARAM)
+                )
+            with revit.Transaction("Add {}".format(COMPONENT_ID_PARAM), doc=family_doc):
+                manager.AddParameter(definitions[0], DB.GroupTypeId.Data, True)
+        family_doc.LoadFamily(doc, OverwriteFamilyOptions())
+    finally:
+        app.SharedParametersFilename = previous_file
+        family_doc.Close(False)
+
+
+def offer_component_id_parameter(annotations):
+    """Warn about annotations lacking LEGEND_COMPONENT_ID and offer to add it.
+
+    The parameter is added to each family in a background copy that is loaded back
+    into the project; nothing is saved to disk. Must be called outside any
+    transaction. Returns True if any family was changed.
+    """
+    families = {}
+    for annotation in annotations:
+        if find_parameter(annotation, COMPONENT_ID_PARAM, COMPONENT_ID_GUID) is None:
+            family = annotation.Symbol.Family
+            families[family.Name] = family
+    if not families:
+        return False
+    names = sorted(families)
+    for name in names:
+        logger.warning(
+            "Annotation family '{}' has no {} parameter.".format(
+                name, COMPONENT_ID_PARAM
+            )
+        )
+    add = forms.alert(
+        "These annotation families have no {} parameter:\n\n{}\n\nAdd it to them "
+        "now? They are changed in the project only and not saved to disk. If not, "
+        "the closest legend component is used.".format(
+            COMPONENT_ID_PARAM, "\n".join(names)
+        ),
+        title="Annotation Link Parameter Missing",
+        yes=True,
+        no=True,
+    )
+    if not add:
+        return False
+    for name in names:
+        if not families[name].IsEditable:
+            logger.warning("Family '{}' cannot be edited.".format(name))
+            continue
+        add_component_id_parameter(families[name])
+    return True
 
 
 def set_component_link(annotation, component):

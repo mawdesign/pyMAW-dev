@@ -257,6 +257,7 @@ def layout_walls_in_legend():
     lib.ensure_wall_legend_parameters()
     settings = lib.load_settings()
     template = lib.choose_template(doc, settings)
+    lib.offer_template_link_parameter(doc, template)
 
     slots, warnings = lib.read_slots(doc, template)
     capacity = len([s for s in slots if s.usable])
