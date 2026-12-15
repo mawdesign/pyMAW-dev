@@ -195,7 +195,9 @@ def choose_template(doc, settings):
         if label == last_used:
             label = "{}  (last used)".format(label)
         by_label[label] = template
-    labels = sorted(by_label, key=lambda l: (not l.endswith("(last used)"), l.lower()))
+    labels = sorted(
+        by_label, key=lambda name: (not name.endswith("(last used)"), name.lower())
+    )
     selected = forms.SelectFromList.show(
         labels, title="Select template legend", button_name="Use template"
     )
