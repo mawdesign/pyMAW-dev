@@ -17,6 +17,9 @@ from pyrevit import revit, DB, forms, script
 from pyrevit.framework import List
 
 # # ------------------- module imports -------------------
+from curved_insulation_lib import s_curve, split_arc
+
+# # ------------------- module imports -------------------
 from legend_tag_lib import (
     COMPONENT_ID_PARAM,
     ensure_parameters,
@@ -52,6 +55,9 @@ def default_settings():
         "sheet_origin_x_mm": 0.0,
         "sheet_origin_y_mm": 0.0,
         "place_studs": True,
+        "staggered_marker": "_Staggered Studs_",
+        "staggered_stud_spacing_mm": 600.0,
+        "path_line_style": "Thin Lines",
         "title_block_type": None,
         "viewport_type": None,
         "snap_line": "DI__Generic_Line_WM : Invisible",
@@ -400,7 +406,8 @@ def find_batting_reference(doc, view):
 def get_mapped_layers(doc, wall_type, layer_lookup, materials_seen):
     """Return (layers, total width) for a wall type.
 
-    Each layer is (offset from the exterior face, width, entry) for the layers
+    Each layer is (offset from the exterior face, width, entry, material name)
+    for the layers
     whose material has an insulation or stud entry in the mapping. Material names
     of every layer are added to `materials_seen`.
     """
@@ -414,7 +421,7 @@ def get_mapped_layers(doc, wall_type, layer_lookup, materials_seen):
         if material and layer.Width > 0:
             materials_seen.add(material.Name)
         if layer.Width > 0 and entry and (entry.get("insulation") or entry.get("stud")):
-            layers.append((offset, layer.Width, entry))
+            layers.append((offset, layer.Width, entry, material.Name))
         offset += layer.Width
     return layers, offset
 
@@ -469,7 +476,7 @@ def draw_insulation(
     drawn = 0
     minimum = mm_to_ft(settings["insulation_min_width_mm"])
     inset = mm_to_ft(settings["insulation_inset_mm"])
-    for offset, width, entry in layers:
+    for offset, width, entry, _ in layers:
         setting = entry.get("insulation")
         if not setting or width < minimum:
             continue
@@ -529,8 +536,12 @@ def find_stud_symbols(doc, family_name, cache, warnings):
     return cache[key]
 
 
-def match_stud_symbol(symbols, pattern, depth_mm, warnings):
-    """The symbol whose name fits `pattern` with the depth closest to `depth_mm`."""
+def match_stud_symbol(symbols, pattern, depth_mm, warnings, step_down=False):
+    """Return (symbol, depth mm) fitting `pattern` with the depth closest to `depth_mm`.
+
+    With `step_down` the next smaller depth than the closest is used instead.
+    Returns (None, None) with a warning when nothing matches.
+    """
     expression = re.compile(
         "^{}$".format(
             re.escape(pattern).replace(re.escape("{depth}"), r"(\d+(?:\.\d+)?)")
@@ -540,12 +551,11 @@ def match_stud_symbol(symbols, pattern, depth_mm, warnings):
     for name, symbol in symbols:
         found = expression.match(name)
         if found:
-            candidates.append(
-                (abs(float(found.group(1)) - depth_mm), float(found.group(1)), symbol)
-            )
+            depth = float(found.group(1))
+            candidates.append((abs(depth - depth_mm), depth, symbol))
     if not candidates:
         warnings.append("No stud type matches '{}'.".format(pattern))
-        return None
+        return None, None
     difference, depth, symbol = min(candidates, key=lambda c: (c[0], c[1]))
     if difference > STUD_DEPTH_TOLERANCE_MM:
         warnings.append(
@@ -553,30 +563,76 @@ def match_stud_symbol(symbols, pattern, depth_mm, warnings):
                 depth_mm, depth, pattern
             )
         )
-    return symbol
+    if step_down:
+        smaller = [c for c in candidates if c[1] < depth]
+        if smaller:
+            _, depth, symbol = max(smaller, key=lambda c: c[1])
+        else:
+            warnings.append(
+                "No stud smaller than {:.0f} mm for '{}'; it is used unreduced.".format(
+                    depth, pattern
+                )
+            )
+    return symbol, depth
 
 
-def stud_point(kind, bbox, offset, width, base_offset):
-    """Plan: centre of the layer and of the length. Section: base of the layer."""
+def is_staggered(name, settings):
+    marker = settings["staggered_marker"]
+    return bool(marker) and marker.lower() in name.lower()
+
+
+def stud_point(kind, bbox, offset, width, base_offset, left_depth=None):
+    """Plan: centre of the layer and of the length. Section: base of the layer.
+
+    With `left_depth` a section stud of that depth is placed against the interior
+    (left) face of the layer instead of at its centre.
+    """
     centre = offset + width / 2.0
     if kind == "plan":
         return DB.XYZ((bbox.Min.X + bbox.Max.X) / 2.0, bbox.Max.Y - centre, 0)
+    if left_depth is not None:
+        return DB.XYZ(
+            bbox.Max.X - offset - width + left_depth / 2.0, bbox.Min.Y + base_offset, 0
+        )
     return DB.XYZ(bbox.Max.X - centre, bbox.Min.Y + base_offset, 0)
 
 
+def get_stud_symbol(doc, entry, width, cache, warnings, step_down=False):
+    """Return (symbol, depth mm, line based) for a layer's stud entry, or Nones."""
+    stud = entry["stud"]
+    symbols, line_based = find_stud_symbols(doc, stud["family"], cache, warnings)
+    if not symbols:
+        return None, None, False
+    symbol, depth = match_stud_symbol(
+        symbols, stud["type"], width * MM_PER_FOOT, warnings, step_down
+    )
+    return symbol, depth, line_based
+
+
+def create_stud(doc, view, symbol, point, rotate):
+    if not symbol.IsActive:
+        symbol.Activate()
+        doc.Regenerate()
+    instance = doc.Create.NewFamilyInstance(point, symbol, view)
+    if rotate:
+        axis = DB.Line.CreateBound(point, point + DB.XYZ.BasisZ)
+        DB.ElementTransformUtils.RotateElement(doc, instance.Id, axis, -math.pi / 2.0)
+    return instance
+
+
 def place_studs(doc, view, kind, bbox, layers, settings, cache, warnings, stud_ids):
-    """Place a stud detail item per mapped layer; returns the number placed."""
+    """Place a stud detail item per mapped layer; returns the number placed.
+
+    In a section, a staggered layer gets one reduced stud against the interior face.
+    """
     start = len(stud_ids)
     base_offset = mm_to_ft(settings["section_stud_base_offset_mm"])
-    for offset, width, entry in layers:
-        stud = entry.get("stud")
-        if not stud:
+    for offset, width, entry, name in layers:
+        if not entry.get("stud"):
             continue
-        symbols, line_based = find_stud_symbols(doc, stud["family"], cache, warnings)
-        symbol = (
-            match_stud_symbol(symbols, stud["type"], width * MM_PER_FOOT, warnings)
-            if symbols
-            else None
+        reduced = kind == "section" and is_staggered(name, settings)
+        symbol, depth, line_based = get_stud_symbol(
+            doc, entry, width, cache, warnings, reduced
         )
         if symbol is None:
             continue
@@ -584,20 +640,151 @@ def place_studs(doc, view, kind, bbox, layers, settings, cache, warnings, stud_i
             instance = place_line_instance(
                 doc, view, symbol, batting_line(kind, bbox, offset, width)
             )
-            stud_ids.append(instance.Id)
-            continue
-        if not symbol.IsActive:
-            symbol.Activate()
-            doc.Regenerate()
-        point = stud_point(kind, bbox, offset, width, base_offset)
-        instance = doc.Create.NewFamilyInstance(point, symbol, view)
-        if kind == "plan":
-            axis = DB.Line.CreateBound(point, point + DB.XYZ.BasisZ)
-            DB.ElementTransformUtils.RotateElement(
-                doc, instance.Id, axis, -math.pi / 2.0
+        else:
+            point = stud_point(
+                kind,
+                bbox,
+                offset,
+                width,
+                base_offset,
+                mm_to_ft(depth) if reduced else None,
             )
+            instance = create_stud(doc, view, symbol, point, kind == "plan")
         stud_ids.append(instance.Id)
     return len(stud_ids) - start
+
+
+def stagger_positions(length, spacing):
+    """Stud positions along a length: one every spacing / 2, centred on the length."""
+    step = spacing / 2.0
+    count = max(1, int(length / step + 1e-6))
+    first = (length - (count - 1) * step) / 2.0
+    return [first + index * step for index in range(count)]
+
+
+def get_path_style(doc, settings, cache, warnings):
+    """The line style for staggered insulation paths, matched ignoring < >."""
+    if "path style" not in cache:
+        wanted = settings["path_line_style"].strip("<> ").lower()
+        lines = doc.Settings.Categories.get_Item(DB.BuiltInCategory.OST_Lines)
+        style = None
+        for sub in lines.SubCategories:
+            if sub.Name.strip("<> ").lower() == wanted:
+                style = sub.GetGraphicsStyle(DB.GraphicsStyleType.Projection)
+                break
+        if style is None:
+            warnings.append(
+                "Line style '{}' was not found; insulation paths use the "
+                "default.".format(settings["path_line_style"])
+            )
+        cache["path style"] = style
+    return cache["path style"]
+
+
+def weave_path(bbox, top, bottom, depth, xs):
+    """Pieces (lines and arcs) of the insulation centreline weaving between studs.
+
+    The path keeps its batting inside the layer: it runs at one face at a top stud
+    and at the other face at a bottom stud, with S curves between.
+    """
+    half = depth / 2.0
+    ys = [bottom + half if index % 2 == 0 else top - half for index in range(len(xs))]
+    points = [DB.XYZ(bbox.Min.X + x, y, 0) for x, y in zip(xs, ys)]
+    pieces = [DB.Line.CreateBound(DB.XYZ(bbox.Min.X, ys[0], 0), points[0])]
+    for start, end in zip(points, points[1:]):
+        pieces.extend(s_curve(start, end))
+    pieces.append(DB.Line.CreateBound(points[-1], DB.XYZ(bbox.Max.X, ys[-1], 0)))
+    return [piece for piece in pieces if piece.Length > MOVE_TOLERANCE_FT]
+
+
+def draw_woven_insulation(
+    doc, view, pieces, reference, batting_width, style, warnings, batting_ids
+):
+    """Keep the path as detail curves and copy batting along them."""
+    ratio = reference.get_Parameter(DB.BuiltInParameter.INSULATION_SCALE).AsDouble()
+    for piece in pieces:
+        path = doc.Create.NewDetailCurve(view, piece)
+        if style is not None:
+            path.LineStyle = style
+        try:
+            segments = (
+                split_arc(piece, batting_width, ratio)
+                if isinstance(piece, DB.Arc)
+                else [piece]
+            )
+        except Exception as error:
+            warnings.append("Insulation along a curve failed: {}".format(error))
+            continue
+        for segment in segments:
+            new_ids = DB.ElementTransformUtils.CopyElement(doc, reference.Id, DB.XYZ())
+            batting = doc.GetElement(new_ids[0])
+            batting.GeometryCurve = segment
+            width_parameter = batting.get_Parameter(
+                DB.BuiltInParameter.INSULATION_WIDTH
+            )
+            if width_parameter and not width_parameter.IsReadOnly:
+                width_parameter.Set(batting_width)
+            batting_ids.append(batting.Id)
+
+
+def place_staggered(
+    doc, view, bbox, layer, reference, settings, caches, warnings, stud_ids, batting_ids
+):
+    """Staggered studs and woven insulation for one plan layer.
+
+    Returns the layer to treat as an ordinary layer afterwards, or None when done.
+    """
+    offset, width, entry, name = layer
+    stud_cache, line_cache = caches
+    symbol, depth, line_based = get_stud_symbol(
+        doc, entry, width, stud_cache, warnings, True
+    )
+    if symbol is None:
+        return layer
+    if line_based:
+        warnings.append(
+            "{}: a line-based stud family cannot be staggered; placed as a line.".format(
+                name
+            )
+        )
+        return layer
+    top = bbox.Max.Y - offset
+    bottom = top - width
+    depth_ft = mm_to_ft(depth)
+    xs = stagger_positions(
+        bbox.Max.X - bbox.Min.X, mm_to_ft(settings["staggered_stud_spacing_mm"])
+    )
+    for index, x in enumerate(xs):
+        y = top - depth_ft / 2.0 if index % 2 == 0 else bottom + depth_ft / 2.0
+        point = DB.XYZ(bbox.Min.X + x, y, 0)
+        stud_ids.append(create_stud(doc, view, symbol, point, True).Id)
+
+    setting = entry.get("insulation")
+    if not setting:
+        return None
+    batting_width = depth_ft - mm_to_ft(settings["insulation_inset_mm"])
+    if setting != BATTING_MARKER:
+        warnings.append(
+            "{}: line-based insulation is placed straight in staggered layers.".format(
+                name
+            )
+        )
+        return (offset, width, {"insulation": setting}, name)
+    if reference is None:
+        warnings.append("The template has no insulation batting line to copy.")
+        return None
+    pieces = weave_path(bbox, top, bottom, batting_width, xs)
+    draw_woven_insulation(
+        doc,
+        view,
+        pieces,
+        reference,
+        batting_width,
+        get_path_style(doc, settings, line_cache, warnings),
+        warnings,
+        batting_ids,
+    )
+    return None
 
 
 def find_line_symbol(doc, snap_line, warnings):
@@ -802,6 +989,29 @@ def fill_page(
                             DB.Element.Name.__get__(wall_type)
                         )
                     )
+            if layers and slot.kind == "plan":
+                regular = []
+                for layer in layers:
+                    if is_staggered(layer[3], settings) and layer[2].get("stud"):
+                        before = len(batting_ids)
+                        leftover = place_staggered(
+                            doc,
+                            view,
+                            bbox,
+                            layer,
+                            reference,
+                            settings,
+                            (stud_cache, line_cache),
+                            warnings,
+                            stud_ids,
+                            batting_ids,
+                        )
+                        insulation_drawn += 1 if len(batting_ids) > before else 0
+                        if leftover is not None:
+                            regular.append(leftover)
+                    else:
+                        regular.append(layer)
+                layers = regular
             if layers:
                 insulation_drawn += draw_insulation(
                     doc,

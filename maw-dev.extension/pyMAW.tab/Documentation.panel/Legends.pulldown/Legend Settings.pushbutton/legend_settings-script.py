@@ -58,6 +58,14 @@ dimension_spacing_mm       dimension row, and between rows. Plan rows are on the
 insulation_inset_mm        Batting is drawn this much narrower than its layer so
                            it does not cover the layer boundary lines.
 insulation_min_width_mm    Layers narrower than this get no batting.
+staggered_marker           Text that marks a staggered stud material, matched
+                           anywhere in the material name ignoring capitals.
+                           Default "_Staggered Studs_". The material still needs
+                           its own exact entry in layer_elements with a stud.
+staggered_stud_spacing_mm  Stud spacing in each row. Default 600. Studs sit every
+                           half of it, alternating rows.
+path_line_style            Line style for the insulation path kept in the legend,
+                           matched ignoring < >. Default "Thin Lines".
 place_studs                true / false. Remembers the last "Place studs" tick box.
 section_stud_base_offset_mm
                            Extra distance, in mm, a stud sits above the base of
@@ -108,6 +116,19 @@ Suggested stud families
     Metal_Steel_Galvanised_Acoustic Studs_Insulated -> DI_Wall_Stud_Acoustic_WM
     Metal_Steel_Galvanised_Studs (and _Insulated)    -> DI_Wall_Stud_C_section_WM
     Wood_Timber Framing_Untreated (and _Insulated)   -> DI_Framing_Timber_WM
+
+STAGGERED STUDS
+---------------
+A layer whose material name contains staggered_marker and has a stud entry is
+drawn as staggered studs. The stud type is chosen as usual, then reduced to the
+next smaller depth (a 150 layer with 140 and 90 types gets 90 studs).
+Plan: two rows, flush to the layer faces. Studs are every spacing / 2 along the
+length, centred, the first against the top (exterior) face, then alternating.
+If the layer also has "<Insulation Batting Lines>", batting (stud depth less
+insulation_inset_mm wide) weaves between the studs along tangent arcs. The path
+is kept as detail lines in path_line_style so it can be adjusted afterwards.
+Section: one reduced stud at the base, against the interior (left) face.
+Line-based stud families cannot be staggered; they are placed as a line.
 
 If layer_elements is empty, nothing is drawn, whatever the tick boxes say.
 """
