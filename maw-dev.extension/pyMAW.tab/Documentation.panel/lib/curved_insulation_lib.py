@@ -15,29 +15,30 @@ MIN_CURVE_LENGTH_FT = 0.003
 
 
 def batting_segments(arc, loop, factor):
-    """Straight segments that draw batting along an arc without gaps.
+    """Chords along an arc that draw batting as continuous whole loops.
 
-    Revit draws a batting line only as whole loops, so each segment is made at
-    least `factor` loops long and starts one chord after the last. The segments
-    overlap slightly, which draws as a continuous run. `loop` is the length of one
-    batting loop, batting width / the line's scale ratio.
+    Revit draws a batting line only as whole loops, so every chord is `factor`
+    loops long (just over one). Chords start one chord after the last, so their
+    ends meet, and the final chord is pulled back to end on the arc end, overlapping
+    its neighbour. `loop` is the length of one batting loop, width / scale ratio.
+    Arcs shorter than one chord get none.
     """
-    centre = arc.Center
-    count = max(1, int(math.ceil(arc.Length / loop - 1e-6)))
-    points = [arc.Evaluate(index / float(count), True) for index in range(count + 1)]
+    radius = arc.Radius
+    chord = loop * factor
+    if chord >= 2.0 * radius:
+        return []
+    step = 2.0 * math.asin(chord / (2.0 * radius))
+    total = arc.Length / radius
+    if step > total:
+        return []
+    count = int(math.ceil(total / step - 1e-6))
+    starts = [index * step for index in range(count - 1)] + [total - step]
     segments = []
-    for start, end in zip(points, points[1:]):
-        chord = start.DistanceTo(end)
-        middle = (start + end) / 2.0
-        outward = (middle - centre).Normalize()
-        sag = arc.Radius - middle.DistanceTo(centre)
-        shift = outward.Multiply(sag / 2.0)
-        direction = (end - start).Normalize()
-        extra = max(loop * factor, chord) - chord
+    for start in starts:
         segments.append(
             DB.Line.CreateBound(
-                start + shift - direction.Multiply(extra / 2.0),
-                end + shift + direction.Multiply(extra / 2.0),
+                arc.Evaluate(start / total, True),
+                arc.Evaluate((start + step) / total, True),
             )
         )
     return segments

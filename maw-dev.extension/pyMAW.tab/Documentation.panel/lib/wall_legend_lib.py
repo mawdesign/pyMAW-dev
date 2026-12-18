@@ -40,6 +40,7 @@ MM_PER_FOOT = 304.8
 MOVE_TOLERANCE_FT = 1e-4
 BATTING_MARKER = "<Insulation Batting Lines>"
 STUD_DEPTH_TOLERANCE_MM = 5.0
+COPY_AWAY_FT = 100.0
 DEFAULT_STAGGER_SPACING_MM = 600.0
 STUD_KEYS = ("family", "type", "sizes", "staggered", "spacing_mm")
 LINE_WIDTH_PARAMETERS = ("Insulation Width", "Width")
@@ -64,7 +65,7 @@ def default_settings():
         "viewport_type": None,
         "snap_line": "DI__Generic_Line_WM : Invisible",
         "insulation_inset_mm": 5.0,
-        "insulation_segment_factor": 1.15,
+        "insulation_segment_factor": 1.05,
         "insulation_min_width_mm": 10.0,
         "dimension_layers": False,
         "dimension_core": False,
@@ -499,8 +500,14 @@ def get_line_symbol(doc, text, cache, warnings):
 
 
 def copy_batting(doc, reference, curve, width, warnings, batting_ids):
-    """Copy the reference batting onto a curve; a failed copy is deleted again."""
-    new_ids = DB.ElementTransformUtils.CopyElement(doc, reference.Id, DB.XYZ())
+    """Copy the reference batting onto a curve; a failed copy is deleted again.
+
+    The copy is made well away from the reference, so Revit cannot join its ends to
+    the reference's ends and drag them along when the copy's curve is set.
+    """
+    new_ids = DB.ElementTransformUtils.CopyElement(
+        doc, reference.Id, DB.XYZ(0, COPY_AWAY_FT, 0)
+    )
     batting = doc.GetElement(new_ids[0])
     try:
         batting.GeometryCurve = curve
