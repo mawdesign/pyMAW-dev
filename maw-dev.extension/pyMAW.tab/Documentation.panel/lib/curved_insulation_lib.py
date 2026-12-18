@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """Curved insulation helpers shared by the wall legend tools.
 
-split_arc is translated from mikaeldeity/CurvedInsulation (Mikael Santrolli),
-MIT License, as used by the Curved Insulation tool.
+The batting loop length (width / scale ratio) follows mikaeldeity/CurvedInsulation
+(Mikael Santrolli), MIT License, as used by the Curved Insulation tool.
 """
 
 # # -------------- Standard Library Imports --------------
@@ -11,24 +11,36 @@ import math
 # # ------------------ pyRevit Imports -------------------
 from pyrevit import DB
 
+MIN_CURVE_LENGTH_FT = 0.003
 
-def split_arc(curve, width, ratio):
-    """Straight segments that follow an arc for a batting line of the given width."""
-    offset_arc = curve.CreateOffset(width / 2.0, curve.Normal)
-    radius = offset_arc.Radius
-    chord = 1.1 * (width / ratio)
-    angle = 2.0 * math.asin(chord / (2.0 * radius))
-    arc_angle = offset_arc.Length / offset_arc.Radius
-    divisions = int(math.ceil(arc_angle / angle))
-    points = [
-        offset_arc.Evaluate(index * (1.0 / divisions), True)
-        for index in range(divisions + 1)
-    ]
-    lines = []
-    for index in range(len(points) - 1):
-        line = DB.Line.CreateBound(points[index], points[index + 1])
-        lines.append(line.CreateOffset(width / 2.0, curve.Normal.Negate()))
-    return lines
+
+def batting_segments(arc, loop, factor):
+    """Straight segments that draw batting along an arc without gaps.
+
+    Revit draws a batting line only as whole loops, so each segment is made at
+    least `factor` loops long and starts one chord after the last. The segments
+    overlap slightly, which draws as a continuous run. `loop` is the length of one
+    batting loop, batting width / the line's scale ratio.
+    """
+    centre = arc.Center
+    count = max(1, int(math.ceil(arc.Length / loop - 1e-6)))
+    points = [arc.Evaluate(index / float(count), True) for index in range(count + 1)]
+    segments = []
+    for start, end in zip(points, points[1:]):
+        chord = start.DistanceTo(end)
+        middle = (start + end) / 2.0
+        outward = (middle - centre).Normalize()
+        sag = arc.Radius - middle.DistanceTo(centre)
+        shift = outward.Multiply(sag / 2.0)
+        direction = (end - start).Normalize()
+        extra = max(loop * factor, chord) - chord
+        segments.append(
+            DB.Line.CreateBound(
+                start + shift - direction.Multiply(extra / 2.0),
+                end + shift + direction.Multiply(extra / 2.0),
+            )
+        )
+    return segments
 
 
 def weave(points, x_min, x_max):
@@ -54,7 +66,7 @@ def weave(points, x_min, x_max):
     curves = []
     for kind, start, end, level, radius, side, centre_x in pieces:
         start, end = max(start, x_min), min(end, x_max)
-        if end - start < 1e-4:
+        if end - start < MIN_CURVE_LENGTH_FT:
             continue
         if kind == "line":
             curves.append(

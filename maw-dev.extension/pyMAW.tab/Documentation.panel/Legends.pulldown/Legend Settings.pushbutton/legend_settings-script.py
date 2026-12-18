@@ -58,6 +58,9 @@ dimension_spacing_mm       dimension row, and between rows. Plan rows are on the
 insulation_inset_mm        Batting is drawn this much narrower than its layer so
                            it does not cover the layer boundary lines.
 insulation_min_width_mm    Layers narrower than this get no batting.
+insulation_segment_factor  Length of each batting segment along a curve, in batting
+                           loops. Revit only draws whole loops, so segments are made
+                           a little long (default 1.15) and overlap slightly.
 path_line_style            Line style for the insulation path kept in the legend,
                            matched ignoring < >. Default "Thin Lines".
 warning_text_type          Text note type for the warning notes written below a

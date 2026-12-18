@@ -17,7 +17,7 @@ from pyrevit import revit, DB, forms, script
 from pyrevit.framework import List
 
 # # ------------------- module imports -------------------
-from curved_insulation_lib import split_arc, weave
+from curved_insulation_lib import MIN_CURVE_LENGTH_FT, batting_segments, weave
 
 # # ------------------- module imports -------------------
 from legend_tag_lib import (
@@ -64,6 +64,7 @@ def default_settings():
         "viewport_type": None,
         "snap_line": "DI__Generic_Line_WM : Invisible",
         "insulation_inset_mm": 5.0,
+        "insulation_segment_factor": 1.15,
         "insulation_min_width_mm": 10.0,
         "dimension_layers": False,
         "dimension_core": False,
@@ -497,6 +498,23 @@ def get_line_symbol(doc, text, cache, warnings):
     return symbol
 
 
+def copy_batting(doc, reference, curve, width, warnings, batting_ids):
+    """Copy the reference batting onto a curve; a failed copy is deleted again."""
+    new_ids = DB.ElementTransformUtils.CopyElement(doc, reference.Id, DB.XYZ())
+    batting = doc.GetElement(new_ids[0])
+    try:
+        batting.GeometryCurve = curve
+    except Exception as error:
+        doc.Delete(batting.Id)
+        warnings.append("A batting segment could not be drawn: {}".format(error))
+        return False
+    width_parameter = batting.get_Parameter(DB.BuiltInParameter.INSULATION_WIDTH)
+    if width_parameter and not width_parameter.IsReadOnly:
+        width_parameter.Set(width)
+    batting_ids.append(batting.Id)
+    return True
+
+
 def draw_insulation(
     doc, view, kind, bbox, layers, reference, settings, warnings, batting_ids, cache
 ):
@@ -519,15 +537,10 @@ def draw_insulation(
             if reference is None:
                 warnings.append("The template has no insulation batting line to copy.")
                 continue
-            new_ids = DB.ElementTransformUtils.CopyElement(doc, reference.Id, DB.XYZ())
-            batting = doc.GetElement(new_ids[0])
-            batting.GeometryCurve = curve
-            width_parameter = batting.get_Parameter(
-                DB.BuiltInParameter.INSULATION_WIDTH
-            )
-            if width_parameter and not width_parameter.IsReadOnly:
-                width_parameter.Set(width - inset)
-            batting_ids.append(batting.Id)
+            if not copy_batting(
+                doc, reference, curve, width - inset, warnings, batting_ids
+            ):
+                continue
         elif ":" in setting:
             symbol = get_line_symbol(doc, setting, cache, warnings)
             if symbol is None:
@@ -779,33 +792,26 @@ def weave_path(bbox, top, bottom, batting_width, xs, step):
 
 
 def draw_woven_insulation(
-    doc, view, pieces, reference, batting_width, style, warnings, batting_ids
+    doc, view, pieces, reference, batting_width, settings, style, warnings, batting_ids
 ):
     """Keep the path as detail curves and copy batting along them."""
     ratio = reference.get_Parameter(DB.BuiltInParameter.INSULATION_SCALE).AsDouble()
+    loop = batting_width / ratio if ratio > 0 else 0.0
     for piece in pieces:
         path = doc.Create.NewDetailCurve(view, piece)
         if style is not None:
             path.LineStyle = style
-        try:
-            segments = (
-                split_arc(piece, batting_width, ratio)
-                if isinstance(piece, DB.Arc)
-                else [piece]
+        if isinstance(piece, DB.Arc):
+            if loop <= MIN_CURVE_LENGTH_FT:
+                warnings.append("The batting line's scale ratio is not usable.")
+                continue
+            segments = batting_segments(
+                piece, loop, settings["insulation_segment_factor"]
             )
-        except Exception as error:
-            warnings.append("Insulation along a curve failed: {}".format(error))
-            continue
+        else:
+            segments = [piece]
         for segment in segments:
-            new_ids = DB.ElementTransformUtils.CopyElement(doc, reference.Id, DB.XYZ())
-            batting = doc.GetElement(new_ids[0])
-            batting.GeometryCurve = segment
-            width_parameter = batting.get_Parameter(
-                DB.BuiltInParameter.INSULATION_WIDTH
-            )
-            if width_parameter and not width_parameter.IsReadOnly:
-                width_parameter.Set(batting_width)
-            batting_ids.append(batting.Id)
+            copy_batting(doc, reference, segment, batting_width, warnings, batting_ids)
 
 
 def place_staggered(
@@ -857,6 +863,7 @@ def place_staggered(
         weave_path(bbox, top, bottom, batting_width, xs, step),
         reference,
         batting_width,
+        settings,
         get_path_style(doc, settings, line_cache, warnings),
         warnings,
         batting_ids,
