@@ -17,7 +17,7 @@ from pyrevit import revit, DB, forms, script
 from pyrevit.framework import List
 
 # # ------------------- module imports -------------------
-from curved_insulation_lib import s_curve, split_arc
+from curved_insulation_lib import split_arc, weave
 
 # # ------------------- module imports -------------------
 from legend_tag_lib import (
@@ -40,6 +40,8 @@ MM_PER_FOOT = 304.8
 MOVE_TOLERANCE_FT = 1e-4
 BATTING_MARKER = "<Insulation Batting Lines>"
 STUD_DEPTH_TOLERANCE_MM = 5.0
+DEFAULT_STAGGER_SPACING_MM = 600.0
+STUD_KEYS = ("family", "type", "sizes", "staggered", "spacing_mm")
 LINE_WIDTH_PARAMETERS = ("Insulation Width", "Width")
 DIMENSION_KEYS = ("dimension_layers", "dimension_core", "dimension_overall")
 
@@ -55,9 +57,9 @@ def default_settings():
         "sheet_origin_x_mm": 0.0,
         "sheet_origin_y_mm": 0.0,
         "place_studs": True,
-        "staggered_marker": "_Staggered Studs_",
-        "staggered_stud_spacing_mm": 600.0,
         "path_line_style": "Thin Lines",
+        "warning_text_type": None,
+        "warning_note_offset_mm": 2.0,
         "title_block_type": None,
         "viewport_type": None,
         "snap_line": "DI__Generic_Line_WM : Invisible",
@@ -142,6 +144,32 @@ def validate_settings(settings):
             ):
                 problems.append(
                     ('\'{}\': stud needs both "family" and "type".'.format(name), name)
+                )
+            elif set(stud) - set(STUD_KEYS):
+                problems.append(
+                    (
+                        "'{}': unknown stud key(s) {}.".format(
+                            name, ", ".join(sorted(set(stud) - set(STUD_KEYS)))
+                        ),
+                        name,
+                    )
+                )
+            elif "sizes" in stud and not (
+                isinstance(stud["sizes"], list)
+                and stud["sizes"]
+                and all(isinstance(size, (int, float)) for size in stud["sizes"])
+            ):
+                problems.append(
+                    ("'{}': stud sizes must be a list of numbers.".format(name), name)
+                )
+            elif "spacing_mm" in stud and not (
+                isinstance(stud["spacing_mm"], (int, float)) and stud["spacing_mm"] > 0
+            ):
+                problems.append(
+                    (
+                        "'{}': stud spacing_mm must be a number above 0.".format(name),
+                        name,
+                    )
                 )
             elif "{depth}" not in stud["type"]:
                 problems.append(
@@ -456,11 +484,17 @@ def place_line_instance(doc, view, symbol, curve, width=None):
 
 
 def get_line_symbol(doc, text, cache, warnings):
-    """find_line_symbol, remembered so each family is searched for once."""
+    """find_line_symbol, remembered so each family is searched for once.
+
+    Its warnings are repeated on every call so each affected wall reports them.
+    """
     key = text.lower()
     if key not in cache:
-        cache[key] = find_line_symbol(doc, text, warnings)
-    return cache[key]
+        found = []
+        cache[key] = (find_line_symbol(doc, text, found), found)
+    symbol, messages = cache[key]
+    warnings.extend(messages)
+    return symbol
 
 
 def draw_insulation(
@@ -528,20 +562,28 @@ def find_stud_symbols(doc, family_name, cache, warnings):
                 family.FamilyPlacementType == DB.FamilyPlacementType.CurveBasedDetail
             )
             symbols.append((DB.Element.Name.__get__(symbol), symbol))
-        if not symbols:
-            warnings.append(
-                "Stud family '{}' is not loaded in the project.".format(family_name)
-            )
-        cache[key] = (symbols, line_based)
-    return cache[key]
+        message = (
+            None
+            if symbols
+            else "Stud family '{}' is not loaded in the project.".format(family_name)
+        )
+        cache[key] = (symbols, line_based, message)
+    symbols, line_based, message = cache[key]
+    if message:
+        warnings.append(message)
+    return symbols, line_based
 
 
-def match_stud_symbol(symbols, pattern, depth_mm, warnings, step_down=False):
-    """Return (symbol, depth mm) fitting `pattern` with the depth closest to `depth_mm`.
+def match_stud_symbol(symbols, stud, depth_mm, warnings, step_down=False):
+    """Return (symbol, depth mm, reducible) for a stud entry and layer width.
 
-    With `step_down` the next smaller depth than the closest is used instead.
-    Returns (None, None) with a warning when nothing matches.
+    The type name must fit the entry's pattern and, when the entry lists sizes, be
+    one of them. The closest depth to `depth_mm` is used; with `step_down` the next
+    smaller depth is used instead, and `reducible` says whether there was one.
+    Returns (None, None, False) with a warning when nothing matches.
     """
+    pattern = stud["type"]
+    sizes = stud.get("sizes")
     expression = re.compile(
         "^{}$".format(
             re.escape(pattern).replace(re.escape("{depth}"), r"(\d+(?:\.\d+)?)")
@@ -550,12 +592,18 @@ def match_stud_symbol(symbols, pattern, depth_mm, warnings, step_down=False):
     candidates = []
     for name, symbol in symbols:
         found = expression.match(name)
-        if found:
-            depth = float(found.group(1))
+        if not found:
+            continue
+        depth = float(found.group(1))
+        if sizes is None or any(abs(depth - size) < 0.01 for size in sizes):
             candidates.append((abs(depth - depth_mm), depth, symbol))
     if not candidates:
-        warnings.append("No stud type matches '{}'.".format(pattern))
-        return None, None
+        warnings.append(
+            "No stud type matches '{}'{}.".format(
+                pattern, " in the sizes {}".format(sizes) if sizes else ""
+            )
+        )
+        return None, None, False
     difference, depth, symbol = min(candidates, key=lambda c: (c[0], c[1]))
     if difference > STUD_DEPTH_TOLERANCE_MM:
         warnings.append(
@@ -563,22 +611,17 @@ def match_stud_symbol(symbols, pattern, depth_mm, warnings, step_down=False):
                 depth_mm, depth, pattern
             )
         )
-    if step_down:
-        smaller = [c for c in candidates if c[1] < depth]
-        if smaller:
-            _, depth, symbol = max(smaller, key=lambda c: c[1])
-        else:
-            warnings.append(
-                "No stud smaller than {:.0f} mm for '{}'; it is used unreduced.".format(
-                    depth, pattern
-                )
-            )
-    return symbol, depth
+    if not step_down:
+        return symbol, depth, True
+    smaller = [c for c in candidates if c[1] < depth]
+    if not smaller:
+        return symbol, depth, False
+    _, depth, symbol = max(smaller, key=lambda c: c[1])
+    return symbol, depth, True
 
 
-def is_staggered(name, settings):
-    marker = settings["staggered_marker"]
-    return bool(marker) and marker.lower() in name.lower()
+def is_staggered(entry):
+    return bool(entry.get("stud", {}).get("staggered"))
 
 
 def stud_point(kind, bbox, offset, width, base_offset, left_depth=None):
@@ -598,15 +641,15 @@ def stud_point(kind, bbox, offset, width, base_offset, left_depth=None):
 
 
 def get_stud_symbol(doc, entry, width, cache, warnings, step_down=False):
-    """Return (symbol, depth mm, line based) for a layer's stud entry, or Nones."""
+    """Return (symbol, depth mm, line based, reducible) for a stud entry."""
     stud = entry["stud"]
     symbols, line_based = find_stud_symbols(doc, stud["family"], cache, warnings)
     if not symbols:
-        return None, None, False
-    symbol, depth = match_stud_symbol(
-        symbols, stud["type"], width * MM_PER_FOOT, warnings, step_down
+        return None, None, False, False
+    symbol, depth, reducible = match_stud_symbol(
+        symbols, stud, width * MM_PER_FOOT, warnings, step_down
     )
-    return symbol, depth, line_based
+    return symbol, depth, line_based, reducible
 
 
 def create_stud(doc, view, symbol, point, rotate):
@@ -621,19 +664,13 @@ def create_stud(doc, view, symbol, point, rotate):
 
 
 def place_studs(doc, view, kind, bbox, layers, settings, cache, warnings, stud_ids):
-    """Place a stud detail item per mapped layer; returns the number placed.
-
-    In a section, a staggered layer gets one reduced stud against the interior face.
-    """
+    """Place one stud detail item per layer with a stud entry; returns the number."""
     start = len(stud_ids)
     base_offset = mm_to_ft(settings["section_stud_base_offset_mm"])
-    for offset, width, entry, name in layers:
+    for offset, width, entry, _ in layers:
         if not entry.get("stud"):
             continue
-        reduced = kind == "section" and is_staggered(name, settings)
-        symbol, depth, line_based = get_stud_symbol(
-            doc, entry, width, cache, warnings, reduced
-        )
+        symbol, _, line_based, _ = get_stud_symbol(doc, entry, width, cache, warnings)
         if symbol is None:
             continue
         if line_based:
@@ -641,17 +678,50 @@ def place_studs(doc, view, kind, bbox, layers, settings, cache, warnings, stud_i
                 doc, view, symbol, batting_line(kind, bbox, offset, width)
             )
         else:
-            point = stud_point(
-                kind,
-                bbox,
-                offset,
-                width,
-                base_offset,
-                mm_to_ft(depth) if reduced else None,
-            )
+            point = stud_point(kind, bbox, offset, width, base_offset)
             instance = create_stud(doc, view, symbol, point, kind == "plan")
         stud_ids.append(instance.Id)
     return len(stud_ids) - start
+
+
+def staggered_choice(doc, layer, cache, warnings):
+    """Return (symbol, depth mm) to stagger a layer with, or None to draw it regular.
+
+    A warning says why when it cannot be staggered.
+    """
+    _, width, entry, _ = layer
+    symbol, depth, line_based, reducible = get_stud_symbol(
+        doc, entry, width, cache, warnings, True
+    )
+    if symbol is None:
+        return None
+    if line_based:
+        warnings.append(
+            "A line-based stud family cannot be staggered; drawn as a regular wall."
+        )
+        return None
+    if not reducible:
+        warnings.append(
+            "The {:.0f} mm layer is too narrow to stagger studs (smallest valid stud "
+            "{:.0f} mm); drawn as a regular wall.".format(width * MM_PER_FOOT, depth)
+        )
+        return None
+    return symbol, depth
+
+
+def place_section_stagger(doc, view, bbox, layer, choice, settings, stud_ids):
+    """One reduced stud at the base of a section layer, against its interior face."""
+    offset, width, _, _ = layer
+    symbol, depth = choice
+    point = stud_point(
+        "section",
+        bbox,
+        offset,
+        width,
+        mm_to_ft(settings["section_stud_base_offset_mm"]),
+        mm_to_ft(depth),
+    )
+    stud_ids.append(create_stud(doc, view, symbol, point, False).Id)
 
 
 def stagger_positions(length, spacing):
@@ -672,29 +742,40 @@ def get_path_style(doc, settings, cache, warnings):
             if sub.Name.strip("<> ").lower() == wanted:
                 style = sub.GetGraphicsStyle(DB.GraphicsStyleType.Projection)
                 break
-        if style is None:
-            warnings.append(
-                "Line style '{}' was not found; insulation paths use the "
-                "default.".format(settings["path_line_style"])
+        message = (
+            None
+            if style
+            else "Line style '{}' was not found; insulation paths use the default.".format(
+                settings["path_line_style"]
             )
-        cache["path style"] = style
-    return cache["path style"]
+        )
+        cache["path style"] = (style, message)
+    style, message = cache["path style"]
+    if message:
+        warnings.append(message)
+    return style
 
 
-def weave_path(bbox, top, bottom, depth, xs):
-    """Pieces (lines and arcs) of the insulation centreline weaving between studs.
+def weave_path(bbox, top, bottom, batting_width, xs, step):
+    """Pieces of the insulation centreline weaving between the studs.
 
-    The path keeps its batting inside the layer: it runs at one face at a top stud
-    and at the other face at a bottom stud, with S curves between.
+    The batting stays inside the layer: at a top stud the path hugs the bottom face
+    and at a bottom stud the top face. Tangent arcs continue past both ends as if
+    another stud stood one step beyond, and are clipped to the component.
     """
-    half = depth / 2.0
-    ys = [bottom + half if index % 2 == 0 else top - half for index in range(len(xs))]
-    points = [DB.XYZ(bbox.Min.X + x, y, 0) for x, y in zip(xs, ys)]
-    pieces = [DB.Line.CreateBound(DB.XYZ(bbox.Min.X, ys[0], 0), points[0])]
-    for start, end in zip(points, points[1:]):
-        pieces.extend(s_curve(start, end))
-    pieces.append(DB.Line.CreateBound(points[-1], DB.XYZ(bbox.Max.X, ys[-1], 0)))
-    return [piece for piece in pieces if piece.Length > MOVE_TOLERANCE_FT]
+    half = batting_width / 2.0
+
+    def level(index):
+        return bottom + half if index % 2 == 0 else top - half
+
+    points = [(xs[0] - step, level(-1))]
+    points += [(x, level(index)) for index, x in enumerate(xs)]
+    points.append((xs[-1] + step, level(len(xs))))
+    return weave(
+        [(bbox.Min.X + x, y) for x, y in points],
+        bbox.Min.X,
+        bbox.Max.X,
+    )
 
 
 def draw_woven_insulation(
@@ -728,32 +809,29 @@ def draw_woven_insulation(
 
 
 def place_staggered(
-    doc, view, bbox, layer, reference, settings, caches, warnings, stud_ids, batting_ids
+    doc,
+    view,
+    bbox,
+    layer,
+    choice,
+    reference,
+    settings,
+    line_cache,
+    warnings,
+    stud_ids,
+    batting_ids,
 ):
     """Staggered studs and woven insulation for one plan layer.
 
     Returns the layer to treat as an ordinary layer afterwards, or None when done.
     """
     offset, width, entry, name = layer
-    stud_cache, line_cache = caches
-    symbol, depth, line_based = get_stud_symbol(
-        doc, entry, width, stud_cache, warnings, True
-    )
-    if symbol is None:
-        return layer
-    if line_based:
-        warnings.append(
-            "{}: a line-based stud family cannot be staggered; placed as a line.".format(
-                name
-            )
-        )
-        return layer
+    symbol, depth = choice
     top = bbox.Max.Y - offset
     bottom = top - width
     depth_ft = mm_to_ft(depth)
-    xs = stagger_positions(
-        bbox.Max.X - bbox.Min.X, mm_to_ft(settings["staggered_stud_spacing_mm"])
-    )
+    step = mm_to_ft(entry["stud"].get("spacing_mm", DEFAULT_STAGGER_SPACING_MM)) / 2.0
+    xs = stagger_positions(bbox.Max.X - bbox.Min.X, step * 2.0)
     for index, x in enumerate(xs):
         y = top - depth_ft / 2.0 if index % 2 == 0 else bottom + depth_ft / 2.0
         point = DB.XYZ(bbox.Min.X + x, y, 0)
@@ -773,11 +851,10 @@ def place_staggered(
     if reference is None:
         warnings.append("The template has no insulation batting line to copy.")
         return None
-    pieces = weave_path(bbox, top, bottom, batting_width, xs)
     draw_woven_insulation(
         doc,
         view,
-        pieces,
+        weave_path(bbox, top, bottom, batting_width, xs, step),
         reference,
         batting_width,
         get_path_style(doc, settings, line_cache, warnings),
@@ -926,6 +1003,51 @@ def create_dimensions(doc, view, kind, bbox, rows, lines, settings, warnings):
     return count
 
 
+def get_note_type_id(doc, settings, cache, warnings):
+    """The text type for warning notes: the named one, else the default."""
+    if "note type" not in cache:
+        name = settings.get("warning_text_type")
+        type_id = doc.GetDefaultElementTypeId(DB.ElementTypeGroup.TextNoteType)
+        if name:
+            for note_type in DB.FilteredElementCollector(doc).OfClass(DB.TextNoteType):
+                if DB.Element.Name.__get__(note_type).lower() == name.lower():
+                    type_id = note_type.Id
+                    break
+            else:
+                warnings.append(
+                    "Text type '{}' was not found; warning notes use the default "
+                    "text type.".format(name)
+                )
+        cache["note type"] = type_id
+    return cache["note type"]
+
+
+def write_wall_warnings(
+    doc, view, wall_name, bbox, messages, settings, cache, warnings
+):
+    """Add a wall's warnings to the run's list and as a text note below the wall."""
+    unique = []
+    for message in messages:
+        if message not in unique:
+            unique.append(message)
+    if not unique:
+        return
+    warnings.extend("{}: {}".format(wall_name, message) for message in unique)
+    gap = mm_to_ft(settings["warning_note_offset_mm"]) * view.Scale
+    try:
+        DB.TextNote.Create(
+            doc,
+            view.Id,
+            DB.XYZ(bbox.Min.X, bbox.Min.Y - gap, 0),
+            "\n".join("WARNING: {}".format(message) for message in unique),
+            get_note_type_id(doc, settings, cache, warnings),
+        )
+    except Exception as error:
+        warnings.append(
+            "{}: the warning note could not be created: {}".format(wall_name, error)
+        )
+
+
 def fill_page(
     doc, view, slots, wall_types, warnings, settings, layer_elements, seen, step
 ):
@@ -964,64 +1086,84 @@ def fill_page(
     stud_ids = []
     batting_ids = []
     pending = []
+    reports = []
     stud_cache = {}
     line_cache = {}
     link_failed = False
     for slot, component, annotation, wall_type in assigned:
+        wall_warnings = []
+        bbox = None
         try:
             align_to_slot(doc, view, component, slot)
+            bbox = component.get_BoundingBox(view)
             layers, _ = get_mapped_layers(doc, wall_type, lookup, seen)
             boundaries, core, total = get_boundaries(wall_type)
             rows = []
             if snap_symbol:
                 rows = dimension_rows(boundaries, core, total, settings)
             if layers or rows:
-                bbox = component.get_BoundingBox(view)
                 thickness = (
                     (bbox.Max.Y - bbox.Min.Y)
                     if slot.kind == "plan"
                     else (bbox.Max.X - bbox.Min.X)
                 )
                 if abs(thickness - total) > mm_to_ft(1.0):
-                    warnings.append(
-                        "{}: the component thickness differs from its layers; "
-                        "layer elements may be misplaced.".format(
-                            DB.Element.Name.__get__(wall_type)
-                        )
+                    wall_warnings.append(
+                        "The component thickness differs from its layers; layer "
+                        "elements may be misplaced."
                     )
-            if layers and slot.kind == "plan":
-                regular = []
-                for layer in layers:
-                    if is_staggered(layer[3], settings) and layer[2].get("stud"):
-                        before = len(batting_ids)
-                        leftover = place_staggered(
-                            doc,
-                            view,
-                            bbox,
-                            layer,
-                            reference,
-                            settings,
-                            (stud_cache, line_cache),
-                            warnings,
-                            stud_ids,
-                            batting_ids,
+            regular = []
+            staggered = []
+            for layer in layers:
+                choice = None
+                if is_staggered(layer[2]):
+                    choice = staggered_choice(doc, layer, stud_cache, wall_warnings)
+                if choice is None:
+                    regular.append(layer)
+                else:
+                    staggered.append((layer, choice))
+            for layer, choice in staggered:
+                if slot.kind == "plan":
+                    before = len(batting_ids)
+                    leftover = place_staggered(
+                        doc,
+                        view,
+                        bbox,
+                        layer,
+                        choice,
+                        reference,
+                        settings,
+                        line_cache,
+                        wall_warnings,
+                        stud_ids,
+                        batting_ids,
+                    )
+                    insulation_drawn += 1 if len(batting_ids) > before else 0
+                    if leftover is not None:
+                        regular.append(leftover)
+                else:
+                    place_section_stagger(
+                        doc, view, bbox, layer, choice, settings, stud_ids
+                    )
+                    if layer[2].get("insulation"):
+                        regular.append(
+                            (
+                                layer[0],
+                                layer[1],
+                                {"insulation": layer[2]["insulation"]},
+                                layer[3],
+                            )
                         )
-                        insulation_drawn += 1 if len(batting_ids) > before else 0
-                        if leftover is not None:
-                            regular.append(leftover)
-                    else:
-                        regular.append(layer)
-                layers = regular
-            if layers:
+            if regular:
                 insulation_drawn += draw_insulation(
                     doc,
                     view,
                     slot.kind,
                     bbox,
-                    layers,
+                    regular,
                     reference,
                     settings,
-                    warnings,
+                    wall_warnings,
                     batting_ids,
                     line_cache,
                 )
@@ -1030,22 +1172,29 @@ def fill_page(
                     view,
                     slot.kind,
                     bbox,
-                    layers,
+                    regular,
                     settings,
                     stud_cache,
-                    warnings,
+                    wall_warnings,
                     stud_ids,
                 )
+            report = [DB.Element.Name.__get__(wall_type), bbox, wall_warnings]
+            reports.append(report)
             if rows:
                 lines = place_snap_lines(doc, view, slot.kind, bbox, rows, snap_symbol)
-                pending.append((slot.kind, bbox, rows, lines))
+                pending.append((slot.kind, bbox, rows, lines, wall_warnings))
             if annotation:
-                tag_annotation(annotation, component, warnings)
+                tag_annotation(annotation, component, wall_warnings)
                 link_failed = (
                     not set_component_link(annotation, component) or link_failed
                 )
             placed += 1
         except Exception as error:
+            wall_warnings.append("Layout failed: {}".format(error))
+            if bbox is not None and not any(r[2] is wall_warnings for r in reports):
+                reports.append(
+                    [DB.Element.Name.__get__(wall_type), bbox, wall_warnings]
+                )
             logger.error(
                 "Failed to lay out {}: {}".format(
                     DB.Element.Name.__get__(wall_type), error
@@ -1071,13 +1220,19 @@ def fill_page(
     dimensions = 0
     if pending:
         doc.Regenerate()
-        for kind, bbox, rows, lines in pending:
+        for kind, bbox, rows, lines, wall_warnings in pending:
             try:
                 dimensions += create_dimensions(
-                    doc, view, kind, bbox, rows, lines, settings, warnings
+                    doc, view, kind, bbox, rows, lines, settings, wall_warnings
                 )
             except Exception as error:
-                warnings.append("A dimension could not be created: {}".format(error))
+                wall_warnings.append(
+                    "A dimension could not be created: {}".format(error)
+                )
+    for wall_name, bbox, wall_warnings in reports:
+        write_wall_warnings(
+            doc, view, wall_name, bbox, wall_warnings, settings, line_cache, warnings
+        )
     if link_failed:
         warnings.append(
             "Some annotations have no {} parameter, so they are not linked "

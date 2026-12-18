@@ -31,27 +31,44 @@ def split_arc(curve, width, ratio):
     return lines
 
 
-def s_curve(start, end):
-    """Two tangent arcs forming an S between points, horizontal tangents at both.
+def weave(points, x_min, x_max):
+    """Tangent-arc S curves through points, clipped to x_min..x_max.
 
-    Returns [arc, arc], or [line] when the points are level.
+    `points` is [(x, y)] in ascending x. Each pair is joined by two arcs of equal
+    radius with a horizontal tangent at both points. Level pairs become lines.
+    Returns the Lines and Arcs, in order.
     """
-    rise = end.Y - start.Y
-    if abs(rise) < 1e-6:
-        return [DB.Line.CreateBound(start, end)]
-    sign = 1.0 if rise > 0 else -1.0
-    half_run = (end.X - start.X) / 2.0
-    half_rise = abs(rise) / 2.0
-    radius = (half_run**2 + half_rise**2) / (2.0 * half_rise)
-    middle = DB.XYZ((start.X + end.X) / 2.0, (start.Y + end.Y) / 2.0, start.Z)
-    drop = math.sqrt(radius**2 - (half_run / 2.0) ** 2)
-    first_point = DB.XYZ(
-        start.X + half_run / 2.0, (start.Y + sign * radius) - sign * drop, start.Z
-    )
-    second_point = DB.XYZ(
-        end.X - half_run / 2.0, (end.Y - sign * radius) + sign * drop, start.Z
-    )
-    return [
-        DB.Arc.Create(start, middle, first_point),
-        DB.Arc.Create(middle, end, second_point),
-    ]
+    pieces = []
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        rise = y1 - y0
+        if abs(rise) < 1e-6:
+            pieces.append(("line", x0, x1, y0, 0.0, 0.0, 0.0))
+            continue
+        sign = 1.0 if rise > 0 else -1.0
+        half_run = (x1 - x0) / 2.0
+        half_rise = abs(rise) / 2.0
+        radius = (half_run**2 + half_rise**2) / (2.0 * half_rise)
+        middle = (x0 + x1) / 2.0
+        pieces.append(("arc", x0, middle, y0 + sign * radius, radius, -sign, x0))
+        pieces.append(("arc", middle, x1, y1 - sign * radius, radius, sign, x1))
+    curves = []
+    for kind, start, end, level, radius, side, centre_x in pieces:
+        start, end = max(start, x_min), min(end, x_max)
+        if end - start < 1e-4:
+            continue
+        if kind == "line":
+            curves.append(
+                DB.Line.CreateBound(DB.XYZ(start, level, 0), DB.XYZ(end, level, 0))
+            )
+            continue
+        middle = (start + end) / 2.0
+        arc_points = [
+            DB.XYZ(
+                x,
+                level + side * math.sqrt(max(radius**2 - (x - centre_x) ** 2, 0.0)),
+                0,
+            )
+            for x in (start, end, middle)
+        ]
+        curves.append(DB.Arc.Create(*arc_points))
+    return curves

@@ -58,14 +58,12 @@ dimension_spacing_mm       dimension row, and between rows. Plan rows are on the
 insulation_inset_mm        Batting is drawn this much narrower than its layer so
                            it does not cover the layer boundary lines.
 insulation_min_width_mm    Layers narrower than this get no batting.
-staggered_marker           Text that marks a staggered stud material, matched
-                           anywhere in the material name ignoring capitals.
-                           Default "_Staggered Studs_". The material still needs
-                           its own exact entry in layer_elements with a stud.
-staggered_stud_spacing_mm  Stud spacing in each row. Default 600. Studs sit every
-                           half of it, alternating rows.
 path_line_style            Line style for the insulation path kept in the legend,
                            matched ignoring < >. Default "Thin Lines".
+warning_text_type          Text note type for the warning notes written below a
+                           wall in the legend. null uses the default text type.
+warning_note_offset_mm     Gap, in sheet mm, between the wall and its warning
+                           note.
 place_studs                true / false. Remembers the last "Place studs" tick box.
 section_stud_base_offset_mm
                            Extra distance, in mm, a stud sits above the base of
@@ -102,6 +100,7 @@ insulation
 stud
     A detail item placed in each framing layer, over the insulation.
     family   Detail Item family name.
+    sizes    Optional list of valid stud depths in mm (see STAGGERED STUDS).
     type     Type name pattern. {depth} is replaced by the layer thickness in
              mm, then the closest type is chosen (ties go to the smaller). A
              warning is raised if the nearest type is more than 5 mm out.
@@ -119,16 +118,35 @@ Suggested stud families
 
 STAGGERED STUDS
 ---------------
-A layer whose material name contains staggered_marker and has a stud entry is
-drawn as staggered studs. The stud type is chosen as usual, then reduced to the
-next smaller depth (a 150 layer with 140 and 90 types gets 90 studs).
+Set "staggered": true in a material's stud entry. Other stud keys:
+    sizes       Valid stud depths in mm, e.g. [64, 76]. Only types with these
+                depths are ever used, so a custom size is never picked. Leave out
+                to allow every type that fits the pattern.
+    spacing_mm  Spacing within each row. Default 600. Studs sit every half of it.
+
+  "Metal_Steel_Galvanised_Staggered Studs_Insulated": {
+    "insulation": "<Insulation Batting Lines>",
+    "stud": {"family": "DI_Wall_Stud_C_section_WM", "type": "{depth}mm",
+             "sizes": [64, 76], "staggered": true, "spacing_mm": 600}
+  }
+
+The stud type is chosen as usual, then reduced to the next smaller valid depth (a
+150 layer with 140 and 90 types gets 90 studs). If there is no smaller size, the
+layer is drawn as a regular wall and a warning is written.
 Plan: two rows, flush to the layer faces. Studs are every spacing / 2 along the
 length, centred, the first against the top (exterior) face, then alternating.
-If the layer also has "<Insulation Batting Lines>", batting (stud depth less
-insulation_inset_mm wide) weaves between the studs along tangent arcs. The path
-is kept as detail lines in path_line_style so it can be adjusted afterwards.
+If the material also has "<Insulation Batting Lines>", batting (stud depth less
+insulation_inset_mm wide) weaves between the studs along tangent arcs, continuing
+past the first and last stud as if another stud stood beyond. The path is kept as
+detail lines in path_line_style so it can be adjusted afterwards.
 Section: one reduced stud at the base, against the interior (left) face.
-Line-based stud families cannot be staggered; they are placed as a line.
+Line-based stud families cannot be staggered; they are drawn as regular walls.
+
+WARNINGS
+--------
+Anything that goes wrong for a wall is written as a text note just below it in the
+legend (use warning_text_type to style it) and also listed in the dialog at the
+end. Delete the notes once they are dealt with.
 
 If layer_elements is empty, nothing is drawn, whatever the tick boxes say.
 """
