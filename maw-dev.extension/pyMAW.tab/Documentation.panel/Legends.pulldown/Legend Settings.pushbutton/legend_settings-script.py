@@ -59,7 +59,8 @@ insulation_inset_mm        Batting is drawn this much narrower than its layer so
                            it does not cover the layer boundary lines.
 insulation_min_width_mm    Layers narrower than this get no batting.
 insulation_segment_factor  Length of each batting chord along a curve, in batting
-                           loops, and the spacing between chords. Revit only draws
+                           loops, and the spacing between chords. Chords run on continuously
+                           through the whole path, starting at one end. Revit only draws
                            whole loops, so it is just over 1 (default 1.05). Raise
                            it if gaps show on tight curves; lower it if lines
                            clash or extend.

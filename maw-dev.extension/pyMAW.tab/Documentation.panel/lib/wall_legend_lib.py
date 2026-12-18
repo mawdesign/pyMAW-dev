@@ -17,7 +17,7 @@ from pyrevit import revit, DB, forms, script
 from pyrevit.framework import List
 
 # # ------------------- module imports -------------------
-from curved_insulation_lib import MIN_CURVE_LENGTH_FT, batting_segments, weave
+from curved_insulation_lib import MIN_CURVE_LENGTH_FT, batting_chords, weave
 
 # # ------------------- module imports -------------------
 from legend_tag_lib import (
@@ -808,17 +808,11 @@ def draw_woven_insulation(
         path = doc.Create.NewDetailCurve(view, piece)
         if style is not None:
             path.LineStyle = style
-        if isinstance(piece, DB.Arc):
-            if loop <= MIN_CURVE_LENGTH_FT:
-                warnings.append("The batting line's scale ratio is not usable.")
-                continue
-            segments = batting_segments(
-                piece, loop, settings["insulation_segment_factor"]
-            )
-        else:
-            segments = [piece]
-        for segment in segments:
-            copy_batting(doc, reference, segment, batting_width, warnings, batting_ids)
+    if loop <= MIN_CURVE_LENGTH_FT:
+        warnings.append("The batting line's scale ratio is not usable.")
+        return
+    for chord in batting_chords(pieces, loop, settings["insulation_segment_factor"]):
+        copy_batting(doc, reference, chord, batting_width, warnings, batting_ids)
 
 
 def place_staggered(
