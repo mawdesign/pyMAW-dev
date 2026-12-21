@@ -96,10 +96,19 @@ def open_definition_file():
 def is_compatible_data_type(old_type, new_type):
     """Check that values can move between two data types unchanged.
 
-    Different measurable specs are compatible when they share a unit, such as
-    Length and Distance. Everything else must be the same data type.
+    Text, Multiline Text and URL are interchangeable. Different measurable specs
+    are compatible when they share a unit, such as Length and Distance.
+    Everything else must be the same data type.
     """
     if old_type.TypeId == new_type.TypeId:
+        return True
+    text_specs = (
+        DB.SpecTypeId.String.Text,
+        DB.SpecTypeId.String.MultilineText,
+        DB.SpecTypeId.String.Url,
+    )
+    text_ids = {spec.TypeId for spec in text_specs}
+    if old_type.TypeId in text_ids and new_type.TypeId in text_ids:
         return True
     if not all(DB.UnitUtils.IsMeasurableSpec(t) for t in (old_type, new_type)):
         return False
