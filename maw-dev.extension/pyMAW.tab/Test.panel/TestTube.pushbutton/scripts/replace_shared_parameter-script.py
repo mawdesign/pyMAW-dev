@@ -3,7 +3,8 @@
 
 Swaps a shared project parameter for another one from the shared parameter
 file. The new parameter takes over the old one's categories, instance/type
-binding, group and values, then the old parameter is deleted.
+binding, group and values, then the old parameter is deleted. Only new
+parameters with a compatible data type are offered.
 
 A project parameter whose name differs from the shared parameter file (same
 GUID) is renamed by swapping it to a temporary parameter, deleting it, then
@@ -92,21 +93,46 @@ def open_definition_file():
     return app.OpenSharedParameterFile()
 
 
+def is_compatible_data_type(old_type, new_type):
+    """Check that values can move between two data types unchanged.
+
+    Different measurable specs are compatible when they share a unit, such as
+    Length and Distance. Everything else must be the same data type.
+    """
+    if old_type.TypeId == new_type.TypeId:
+        return True
+    if not all(DB.UnitUtils.IsMeasurableSpec(t) for t in (old_type, new_type)):
+        return False
+    new_units = {unit.TypeId for unit in DB.UnitUtils.GetValidUnits(new_type)}
+    return any(
+        unit.TypeId in new_units for unit in DB.UnitUtils.GetValidUnits(old_type)
+    )
+
+
 def pick_new_definition(definition_file, old_element):
-    """Ask for the new definition, preselecting the one matching the old GUID.
+    """Ask for a compatible definition, preselecting the one matching the old GUID.
 
     Falls back to a name match, then to a searchable list with no preselection.
     """
     options = {}
     matching_guid = None
     matching_name = None
+    old_type = old_element.GetDefinition().GetDataType()
     for group, definition in get_definitions(definition_file):
+        if not is_compatible_data_type(old_type, definition.GetDataType()):
+            continue
         label = "{} : {}".format(group.Name, definition.Name)
         options[label] = definition
         if definition.GUID == old_element.GuidValue:
             matching_guid = label
         elif definition.Name == old_element.Name:
             matching_name = label
+    if not options:
+        forms.alert(
+            "The shared parameter file has no parameter with a compatible data type.",
+            warn_icon=True,
+        )
+        return None
     default = matching_guid or matching_name
     if default:
         selected = forms.ask_for_one_item(
@@ -198,7 +224,7 @@ def copy_categories(categories):
     return copied
 
 
-def replace_parameter(doc, old_element, new_definition, copy_values):
+def replace_parameter(doc, old_element, new_definition):
     """Delete the old parameter and add the new one with the same binding."""
     app = HOST_APP.app
     old_definition = old_element.GetDefinition()
@@ -207,7 +233,7 @@ def replace_parameter(doc, old_element, new_definition, copy_values):
     categories = copy_categories(binding.Categories)
     group = old_definition.GetGroupTypeId()
     varies_across_groups = old_definition.VariesAcrossGroups
-    values = read_values(doc, old_element.GuidValue, binding) if copy_values else []
+    values = read_values(doc, old_element.GuidValue, binding)
 
     with revit.TransactionGroup("Replace shared parameter"):
         with revit.Transaction("Delete old parameter"):
@@ -276,11 +302,11 @@ def replace_via_temporary(doc, old_element, new_guid):
         ) as temp_definition:
             temp_guid = temp_definition.GUID
             total, skipped_out, category_count = replace_parameter(
-                doc, old_element, temp_definition, True
+                doc, old_element, temp_definition
             )
         temp_element = DB.SharedParameterElement.Lookup(doc, temp_guid)
         new_definition = find_definition(open_definition_file(), new_guid)
-        _, skipped_in, _ = replace_parameter(doc, temp_element, new_definition, True)
+        _, skipped_in, _ = replace_parameter(doc, temp_element, new_definition)
     return total, skipped_out + skipped_in, category_count
 
 
@@ -307,15 +333,16 @@ def replace_one():
 
     old_name = old_element.Name
     new_name = new_definition.Name
-    copy_values = has_same_data_type(old_element, new_definition)
+    type_note = ""
+    if not has_same_data_type(old_element, new_definition):
+        type_note = "\n\nThe data type changes from {} to {}.".format(
+            DB.LabelUtils.GetLabelForSpec(old_element.GetDefinition().GetDataType()),
+            DB.LabelUtils.GetLabelForSpec(new_definition.GetDataType()),
+        )
     confirmed = forms.alert(
-        "Replace '{}' with '{}'?\n\n{}\n\nSchedules, filters and tags that use "
-        "the old parameter will lose it.".format(
-            old_name,
-            new_name,
-            "Values will be copied across."
-            if copy_values
-            else "The parameter types differ, so values will NOT be copied.",
+        "Replace '{}' with '{}'?\n\nValues will be copied across.{}\n\nSchedules, "
+        "filters and tags that use the old parameter will lose it.".format(
+            old_name, new_name, type_note
         ),
         title="Replace Shared Parameter",
         yes=True,
@@ -324,13 +351,13 @@ def replace_one():
     if not confirmed:
         return True
 
-    if copy_values and old_element.GuidValue == new_definition.GUID:
+    if old_element.GuidValue == new_definition.GUID:
         copied, skipped, category_count = replace_via_temporary(
             doc, old_element, new_definition.GUID
         )
     else:
         copied, skipped, category_count = replace_parameter(
-            doc, old_element, new_definition, copy_values
+            doc, old_element, new_definition
         )
     forms.alert(
         "Replaced '{}' with '{}'.\n\nCategories kept: {}\nValues copied: {}\n"
