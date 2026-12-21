@@ -4,10 +4,18 @@
 Swaps a shared project parameter for another one from the shared parameter
 file. The new parameter takes over the old one's categories, instance/type
 binding, group and values, then the old parameter is deleted.
+
+A project parameter whose name differs from the shared parameter file (same
+GUID) is renamed by swapping it to a temporary parameter, deleting it, then
+swapping the temporary parameter to the file's definition.
 """
 
 # # -------------- Standard Library Imports --------------
+import os
+import tempfile
 import traceback
+import uuid
+from contextlib import contextmanager
 
 # # ------------------ pyRevit Imports -------------------
 from pyrevit import forms, revit, script, DB, HOST_APP
@@ -24,20 +32,41 @@ def binding_kind(binding):
     return "Type" if isinstance(binding, DB.TypeBinding) else "Instance"
 
 
-def get_project_parameters(doc):
-    """Map "Name [Instance|Type]" to each shared parameter bound in the project."""
+def get_definitions(definition_file):
+    for group in definition_file.Groups:
+        for definition in group.Definitions:
+            yield group, definition
+
+
+def find_definition(definition_file, guid):
+    for _, definition in get_definitions(definition_file):
+        if definition.GUID == guid:
+            return definition
+    return None
+
+
+def get_project_parameters(doc, definition_file):
+    """Map a list label to each shared parameter bound in the project.
+
+    Labels end with the shared parameter file's name for the parameter when it
+    differs from the project's name.
+    """
+    file_names = {d.GUID: d.Name for _, d in get_definitions(definition_file)}
     options = {}
     for element in DB.FilteredElementCollector(doc).OfClass(DB.SharedParameterElement):
         definition = element.GetDefinition()
         binding = get_binding(doc, definition)
         if binding:
             label = "{} [{}]".format(definition.Name, binding_kind(binding))
+            file_name = file_names.get(element.GuidValue)
+            if file_name and file_name != definition.Name:
+                label = "{} - SP File name: {}".format(label, file_name)
             options[label] = element
     return options
 
 
-def pick_old_parameter(doc):
-    options = get_project_parameters(doc)
+def pick_old_parameter(doc, definition_file):
+    options = get_project_parameters(doc, definition_file)
     if not options:
         forms.alert("No bound shared parameters found.", warn_icon=True)
         return None
@@ -63,24 +92,50 @@ def open_definition_file():
     return app.OpenSharedParameterFile()
 
 
-def pick_new_definition():
-    definition_file = open_definition_file()
-    if not definition_file:
-        forms.alert("Could not open a shared parameter file.", warn_icon=True)
-        return None
+def pick_new_definition(definition_file, old_element):
+    """Ask for the new definition, preselecting the one matching the old GUID.
+
+    Falls back to a name match, then to a searchable list with no preselection.
+    """
     options = {}
-    for group in definition_file.Groups:
-        for definition in group.Definitions:
-            options["{} : {}".format(group.Name, definition.Name)] = definition
-    selected = forms.SelectFromList.show(
-        sorted(options),
-        title="New shared parameter",
-        button_name="Select",
-    )
+    matching_guid = None
+    matching_name = None
+    for group, definition in get_definitions(definition_file):
+        label = "{} : {}".format(group.Name, definition.Name)
+        options[label] = definition
+        if definition.GUID == old_element.GuidValue:
+            matching_guid = label
+        elif definition.Name == old_element.Name:
+            matching_name = label
+    default = matching_guid or matching_name
+    if default:
+        selected = forms.ask_for_one_item(
+            sorted(options),
+            default=default,
+            prompt="New shared parameter",
+            title="Replace Shared Parameter",
+        )
+    else:
+        selected = forms.SelectFromList.show(
+            sorted(options),
+            title="New shared parameter",
+            button_name="Select",
+        )
     return options[selected] if selected else None
 
 
+def has_same_data_type(old_element, new_definition):
+    old_type = old_element.GetDefinition().GetDataType()
+    return old_type.TypeId == new_definition.GetDataType().TypeId
+
+
 def find_name_clash(doc, old_element, new_definition):
+    if (
+        old_element.GuidValue == new_definition.GUID
+        and old_element.Name == new_definition.Name
+        and has_same_data_type(old_element, new_definition)
+    ):
+        return "The project parameter already matches the shared parameter file."
     for element in DB.FilteredElementCollector(doc).OfClass(DB.SharedParameterElement):
         if element.Id == old_element.Id:
             continue
@@ -166,8 +221,14 @@ def replace_parameter(doc, old_element, new_definition, copy_values):
             )
             if not doc.ParameterBindings.Insert(new_definition, new_binding, group):
                 raise Exception("Could not add '{}'.".format(new_definition.Name))
+            new_element = DB.SharedParameterElement.Lookup(doc, new_definition.GUID)
+            if new_element.Name != new_definition.Name:
+                raise Exception(
+                    "Revit kept the name '{}' instead of '{}'.".format(
+                        new_element.Name, new_definition.Name
+                    )
+                )
             if not is_type:
-                new_element = DB.SharedParameterElement.Lookup(doc, new_definition.GUID)
                 new_element.GetDefinition().SetAllowVaryBetweenGroups(
                     doc, varies_across_groups
                 )
@@ -180,35 +241,78 @@ def replace_parameter(doc, old_element, new_definition, copy_values):
     return len(values), skipped, categories.Size
 
 
+@contextmanager
+def temporary_definition(name, data_type):
+    """Yield a new definition from a throwaway shared parameter file.
+
+    The user's shared parameter file is restored on exit, so definitions read
+    from it beforehand should be looked up again.
+    """
+    app = HOST_APP.app
+    original_path = app.SharedParametersFilename
+    handle, path = tempfile.mkstemp(suffix=".txt")
+    os.close(handle)
+    try:
+        app.SharedParametersFilename = path
+        group = app.OpenSharedParameterFile().Groups.Create("Temporary")
+        temp_name = "{}_TEMP_{}".format(name, uuid.uuid4().hex[:8])
+        options = DB.ExternalDefinitionCreationOptions(temp_name, data_type)
+        yield group.Definitions.Create(options)
+    finally:
+        app.SharedParametersFilename = original_path
+        os.remove(path)
+
+
+def replace_via_temporary(doc, old_element, new_guid):
+    """Replace a parameter with the file definition that shares its GUID.
+
+    The old parameter has to be deleted before its GUID can be added again
+    under the new name, so its values are held in a temporary parameter.
+    """
+    old_definition = old_element.GetDefinition()
+    with revit.TransactionGroup("Replace shared parameter"):
+        with temporary_definition(
+            old_definition.Name, old_definition.GetDataType()
+        ) as temp_definition:
+            temp_guid = temp_definition.GUID
+            total, skipped_out, category_count = replace_parameter(
+                doc, old_element, temp_definition, True
+            )
+        temp_element = DB.SharedParameterElement.Lookup(doc, temp_guid)
+        new_definition = find_definition(open_definition_file(), new_guid)
+        _, skipped_in, _ = replace_parameter(doc, temp_element, new_definition, True)
+    return total, skipped_out + skipped_in, category_count
+
+
 def replace_one():
     doc = revit.doc
 
-    old_element = pick_old_parameter(doc)
+    definition_file = open_definition_file()
+    if not definition_file:
+        forms.alert("Could not open a shared parameter file.", warn_icon=True)
+        return False
+
+    old_element = pick_old_parameter(doc, definition_file)
     if not old_element:
         return False
 
-    new_definition = pick_new_definition()
+    new_definition = pick_new_definition(definition_file, old_element)
     if not new_definition:
         return False
-
-    # if old_element.GuidValue == new_definition.GUID:
-        # forms.alert("The old and new parameters are the same.", warn_icon=True)
-        # return True
 
     clash = find_name_clash(doc, old_element, new_definition)
     if clash:
         forms.alert(clash, title="Cannot Replace", warn_icon=True)
         return True
 
-    old_definition = old_element.GetDefinition()
-    copy_values = (
-        old_definition.GetDataType().TypeId == new_definition.GetDataType().TypeId
-    )
+    old_name = old_element.Name
+    new_name = new_definition.Name
+    copy_values = has_same_data_type(old_element, new_definition)
     confirmed = forms.alert(
         "Replace '{}' with '{}'?\n\n{}\n\nSchedules, filters and tags that use "
         "the old parameter will lose it.".format(
-            old_definition.Name,
-            new_definition.Name,
+            old_name,
+            new_name,
             "Values will be copied across."
             if copy_values
             else "The parameter types differ, so values will NOT be copied.",
@@ -220,14 +324,19 @@ def replace_one():
     if not confirmed:
         return True
 
-    copied, skipped, category_count = replace_parameter(
-        doc, old_element, new_definition, copy_values
-    )
+    if copy_values and old_element.GuidValue == new_definition.GUID:
+        copied, skipped, category_count = replace_via_temporary(
+            doc, old_element, new_definition.GUID
+        )
+    else:
+        copied, skipped, category_count = replace_parameter(
+            doc, old_element, new_definition, copy_values
+        )
     forms.alert(
         "Replaced '{}' with '{}'.\n\nCategories kept: {}\nValues copied: {}\n"
         "Values skipped: {}".format(
-            old_definition.Name,
-            new_definition.Name,
+            old_name,
+            new_name,
             category_count,
             copied - skipped,
             skipped,
@@ -237,7 +346,7 @@ def replace_one():
     return True
 
 
-if __name__ == "__main__":
+def main():
     try:
         while replace_one() and forms.alert(
             "Replace another parameter?", yes=True, no=True
@@ -245,3 +354,7 @@ if __name__ == "__main__":
             pass
     except Exception:
         print(traceback.format_exc())
+
+
+if __name__ == "__main__":
+    main()
