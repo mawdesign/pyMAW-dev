@@ -76,10 +76,14 @@ material_tag               Material Tag "Family : Type" used to tag layers. It m
 layer_tag_pitch_mm         Pitch (sheet mm) of tag rows above and below the wall
                            and of the arrows along it. The first arrow is one pitch
                            left of the text.
-layer_tag_text_offset_mm   Gap (sheet mm) from the wall's right end to the tag text.
-layer_tag_arrow_inset_mm   Distance (sheet mm) the arrows sit left of the text, before
-                           the pitch steps. Must be big enough that every arrow
-                           lands inside the wall: 30 is 300 mm at 1:10.
+layer_tag_text_offset_mm   Distance (sheet mm) from the wall's right end to the tag
+                           insertion point. Negative puts the text inside the
+                           wall's length. Default -40.
+layer_tag_arrow_inset_mm   Extra distance (sheet mm) the arrows sit left of the
+                           text, before the pitch steps. Default 0.
+layer_tag_text_rise_mm     How far (sheet mm) the tag's leader attaches above its
+                           insertion point. The tag is lowered by this much so the
+                           leader runs level into the text. Default 2.5.
 place_studs                true / false. Remembers the last "Place studs" tick box.
 section_stud_base_offset_mm
                            Extra distance, in mm, a stud sits above the base of

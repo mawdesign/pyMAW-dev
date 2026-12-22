@@ -62,8 +62,9 @@ def default_settings():
         "tag_layers": False,
         "material_tag": None,
         "layer_tag_pitch_mm": 5.0,
-        "layer_tag_text_offset_mm": 10.0,
-        "layer_tag_arrow_inset_mm": 30.0,
+        "layer_tag_text_offset_mm": -40.0,
+        "layer_tag_arrow_inset_mm": 0.0,
+        "layer_tag_text_rise_mm": 2.5,
         "path_line_style": "Thin Lines",
         "warning_text_type": None,
         "warning_note_offset_mm": 2.0,
@@ -1071,36 +1072,44 @@ def get_tag_groups(doc, wall_type):
     return groups
 
 
-def nudge_tags(doc, tag_ids, warnings):
-    """Move the tags a hair and back so Revit reads the material under each arrow."""
-    ids = List[DB.ElementId](tag_ids)
+def nudge_tags(doc, tag_data, warnings):
+    """Move each leader end a hair and back so Revit reads the material under it."""
     nudge = DB.XYZ(TAG_NUDGE_FT, 0, 0)
     try:
         doc.Regenerate()
-        DB.ElementTransformUtils.MoveElements(doc, ids, nudge)
+        tags = [(doc.GetElement(item[0]),) + tuple(item[1:]) for item in tag_data]
+        for tag, end, _, _ in tags:
+            tag.SetLeaderEnd(tag.GetTaggedReferences()[0], end + nudge)
         doc.Regenerate()
-        DB.ElementTransformUtils.MoveElements(doc, ids, nudge.Negate())
+        for tag, end, elbow, head in tags:
+            reference = tag.GetTaggedReferences()[0]
+            tag.SetLeaderEnd(reference, end)
+            tag.SetLeaderElbow(reference, elbow)
+            tag.TagHeadPosition = head
         doc.Regenerate()
     except Exception as error:
         warnings.append("Layer tags could not be refreshed: {}".format(error))
 
 
 def tag_layers(
-    doc, view, component, bbox, wall_type, symbol, settings, warnings, tag_ids
+    doc, view, component, bbox, wall_type, symbol, settings, warnings, tag_data
 ):
     """Material-tag each layer run of a plan wall; returns the number of tags.
 
     Runs below the wall centreline are tagged below, the rest above. Rows stack
     outward from the wall, the run nearest the centreline in the first row. Leaders
     step out: up or down from the arrow at the layer centre, then across to the
-    text. The tag picks its layer from where its leader ends. Tag ids are added to
-    `tag_ids` so they can be nudged to make Revit read their material. Arrows sit one pitch further left for each row, starting one pitch left
-    of the text, and stop at the wall's left end.
+    text. Arrows sit one pitch further left for each row, starting one pitch left
+    of the text, and stop at the wall's left end. The tag picks its layer from where
+    its leader ends. Each tag's (id, end, elbow, head) is added to `tag_data` so
+    Revit can be made to read its material afterwards.
     """
     groups = get_tag_groups(doc, wall_type)
-    pitch = mm_to_ft(settings["layer_tag_pitch_mm"]) * view.Scale
-    text_x = bbox.Max.X + mm_to_ft(settings["layer_tag_text_offset_mm"]) * view.Scale
-    arrow_start = text_x - mm_to_ft(settings["layer_tag_arrow_inset_mm"]) * view.Scale
+    scale = view.Scale
+    pitch = mm_to_ft(settings["layer_tag_pitch_mm"]) * scale
+    rise = mm_to_ft(settings["layer_tag_text_rise_mm"]) * scale
+    text_x = bbox.Max.X + mm_to_ft(settings["layer_tag_text_offset_mm"]) * scale
+    arrow_start = text_x - mm_to_ft(settings["layer_tag_arrow_inset_mm"]) * scale
     middle_y = (bbox.Min.Y + bbox.Max.Y) / 2.0
     above, below = [], []
     for group in groups:
@@ -1118,10 +1127,11 @@ def tag_layers(
             if arrow_x < bbox.Min.X:
                 arrow_x = bbox.Min.X
                 clamped = True
-            row_y = (
-                bbox.Max.Y if direction > 0 else bbox.Min.Y
-            ) + direction * row * pitch
-            head = DB.XYZ(text_x, row_y, 0)
+            edge_y = bbox.Max.Y if direction > 0 else bbox.Min.Y
+            row_y = edge_y + direction * row * pitch
+            end = DB.XYZ(arrow_x, group["y"], 0)
+            elbow = DB.XYZ(arrow_x, row_y, 0)
+            head = DB.XYZ(text_x, row_y - rise, 0)
             try:
                 tag = DB.IndependentTag.Create(
                     doc,
@@ -1130,15 +1140,15 @@ def tag_layers(
                     DB.Reference(component),
                     True,
                     DB.TagOrientation.Horizontal,
-                    DB.XYZ(arrow_x, group["y"], 0),
+                    end,
                 )
                 tag.LeaderEndCondition = DB.LeaderEndCondition.Free
                 # API-QUIRK: a material tag in a legend references the whole component and takes its layer from where it is placed, so it is created at the layer centre and the head is moved afterwards; the leader end is set per tagged reference once the leader is free
                 reference = tag.GetTaggedReferences()[0]
-                tag.SetLeaderEnd(reference, DB.XYZ(arrow_x, group["y"], 0))
-                tag.SetLeaderElbow(reference, DB.XYZ(arrow_x, row_y, 0))
+                tag.SetLeaderEnd(reference, end)
+                tag.SetLeaderElbow(reference, elbow)
                 tag.TagHeadPosition = head
-                tag_ids.append(tag.Id)
+                tag_data.append((tag.Id, end, elbow, head))
                 count += 1
             except Exception as error:
                 warnings.append(
