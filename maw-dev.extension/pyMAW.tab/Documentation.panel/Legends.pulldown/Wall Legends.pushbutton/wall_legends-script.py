@@ -32,6 +32,7 @@ PREFERRED_VIEWPORT_TYPE = "No Title"
 SAVED_KEYS = (
     "draw_insulation",
     "place_studs",
+    "tag_layers",
     "dimension_layers",
     "dimension_core",
     "dimension_overall",
@@ -167,6 +168,9 @@ def ask_parameters(doc, settings):
             "place_studs", "Place studs", default=settings["place_studs"]
         ),
         rpw_forms.CheckBox(
+            "tag_layers", "Tag wall layers", default=settings["tag_layers"]
+        ),
+        rpw_forms.CheckBox(
             "dimension_layers",
             "Dimension all layers",
             default=settings["dimension_layers"],
@@ -200,6 +204,7 @@ def ask_parameters(doc, settings):
         "corner": corner,
         "draw_insulation": form.values["draw_insulation"],
         "place_studs": form.values["place_studs"],
+        "tag_layers": form.values["tag_layers"],
         "dimension_layers": form.values["dimension_layers"],
         "dimension_core": form.values["dimension_core"],
         "dimension_overall": form.values["dimension_overall"],
@@ -332,17 +337,19 @@ def report(
     insulation,
     studs,
     dimensions,
+    tags,
     warnings,
 ):
     summary = (
         "{} legends, {} of {} wall types placed, {} insulation layers, "
-        "{} studs, {} dimensions, {} sheets".format(
+        "{} studs, {} dimensions, {} layer tags, {} sheets".format(
             legend_count,
             placed,
             wall_type_count,
             insulation,
             studs,
             dimensions,
+            tags,
             sheet_count,
         )
     )
@@ -407,6 +414,7 @@ def layout_walls_in_legend():
     insulation = 0
     studs = 0
     dimensions = 0
+    tags = 0
     progress_steps = [0]
     materials_seen = set()
     layer_elements = lib.filter_layer_elements(
@@ -445,7 +453,7 @@ def layout_walls_in_legend():
                     "{} {}".format(params["legend_name"], legend_suffixes[index]),
                     taken_view_names,
                 )
-                page_placed, page_insulation, page_studs, page_dimensions = (
+                page_placed, page_insulation, page_studs, page_dimensions, page_tags = (
                     lib.fill_page(
                         doc,
                         view,
@@ -462,6 +470,7 @@ def layout_walls_in_legend():
                 insulation += page_insulation
                 studs += page_studs
                 dimensions += page_dimensions
+                tags += page_tags
 
                 if sheet_numbers:
                     create_sheet_with_view(
@@ -487,6 +496,7 @@ def layout_walls_in_legend():
         insulation,
         studs,
         dimensions,
+        tags,
         warnings,
     )
 

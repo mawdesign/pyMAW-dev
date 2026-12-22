@@ -58,6 +58,10 @@ def default_settings():
         "sheet_origin_x_mm": 0.0,
         "sheet_origin_y_mm": 0.0,
         "place_studs": True,
+        "tag_layers": False,
+        "material_tag": None,
+        "layer_tag_pitch_mm": 5.0,
+        "layer_tag_text_offset_mm": 10.0,
         "path_line_style": "Thin Lines",
         "warning_text_type": None,
         "warning_note_offset_mm": 2.0,
@@ -114,6 +118,9 @@ def validate_settings(settings):
     snap_line = settings.get("snap_line")
     if snap_line and ":" not in snap_line:
         problems.append(('snap_line must be "Family : Type".', "snap_line"))
+    material_tag = settings.get("material_tag")
+    if material_tag and ":" not in material_tag:
+        problems.append(('material_tag must be "Family : Type".', "material_tag"))
     entries = settings.get("layer_elements", {})
     if not isinstance(entries, dict):
         return [("layer_elements must be an object {...}.", "layer_elements")]
@@ -1011,6 +1018,167 @@ def create_dimensions(doc, view, kind, bbox, rows, lines, settings, warnings):
     return count
 
 
+def find_material_tag(doc, text, warnings):
+    """The Material Tag type named "Family : Type", or None with a warning."""
+    if not text or ":" not in text:
+        warnings.append('Set material_tag ("Family : Type") to tag wall layers.')
+        return None
+    family_name, _, type_name = text.partition(":")
+    family_name, type_name = family_name.strip().lower(), type_name.strip().lower()
+    tags_category = int(DB.BuiltInCategory.OST_MaterialTags)
+    for symbol in DB.FilteredElementCollector(doc).OfClass(DB.FamilySymbol):
+        if (
+            symbol.Category
+            and get_id_value(symbol.Category.Id) == tags_category
+            and symbol.Family.Name.lower() == family_name
+            and DB.Element.Name.__get__(symbol).lower() == type_name
+        ):
+            if not symbol.IsActive:
+                symbol.Activate()
+                doc.Regenerate()
+            return symbol
+    warnings.append("Material tag '{}' is not loaded in the project.".format(text))
+    return None
+
+
+def get_tag_groups(doc, wall_type):
+    """Layer runs to tag, exterior first, as dicts.
+
+    Every layer with a material counts, zero-width ones included. Neighbouring
+    layers of the same material are one run; `occurrence` says which layer of that
+    material the run starts at.
+    """
+    structure = wall_type.GetCompoundStructure()
+    if structure is None:
+        return []
+    groups, offset, seen = [], 0.0, {}
+    for layer in structure.GetLayers():
+        key = get_id_value(layer.MaterialId)
+        if key > 0:
+            occurrence = seen.get(key, 0)
+            seen[key] = occurrence + 1
+            if groups and groups[-1]["key"] == key:
+                groups[-1]["width"] += layer.Width
+            else:
+                groups.append(
+                    {
+                        "key": key,
+                        "material": layer.MaterialId,
+                        "offset": offset,
+                        "width": layer.Width,
+                        "occurrence": occurrence,
+                    }
+                )
+        offset += layer.Width
+    return groups
+
+
+def get_material_faces(component, view):
+    """[(material id value, height, face)] for faces of a component with references."""
+    options = DB.Options()
+    options.View = view
+    options.ComputeReferences = True
+    solids = []
+
+    def collect(geometry):
+        for item in geometry:
+            if isinstance(item, DB.GeometryInstance):
+                collect(item.GetInstanceGeometry())
+            elif isinstance(item, DB.Solid):
+                solids.append(item)
+
+    geometry = component.get_Geometry(options)
+    if geometry:
+        collect(geometry)
+    faces = []
+    for solid in solids:
+        for face in solid.Faces:
+            if face.Reference is None:
+                continue
+            box = face.GetBoundingBox()
+            middle = DB.UV((box.Min.U + box.Max.U) / 2.0, (box.Min.V + box.Max.V) / 2.0)
+            faces.append(
+                (get_id_value(face.MaterialElementId), face.Evaluate(middle).Y, face)
+            )
+    return faces
+
+
+def tag_layers(doc, view, component, bbox, wall_type, symbol, settings, warnings):
+    """Material-tag each layer run of a plan wall; returns the number of tags.
+
+    Runs below the wall centreline are tagged below, the rest above. Rows stack
+    outward from the wall, the run nearest the centreline in the first row. Leaders
+    step out: up or down from the arrow at the layer centre, then across to the
+    text. Arrows sit one pitch further left for each row, starting one pitch left
+    of the text, and stop at the wall's left end.
+    """
+    groups = get_tag_groups(doc, wall_type)
+    if not groups:
+        return 0
+    faces = get_material_faces(component, view)
+    if not faces:
+        warnings.append(
+            "Layer tags: the legend component exposed no faces with references."
+        )
+        return 0
+    pitch = mm_to_ft(settings["layer_tag_pitch_mm"]) * view.Scale
+    text_x = bbox.Max.X + mm_to_ft(settings["layer_tag_text_offset_mm"]) * view.Scale
+    middle_y = (bbox.Min.Y + bbox.Max.Y) / 2.0
+    above, below = [], []
+    for group in groups:
+        group["y"] = bbox.Max.Y - (group["offset"] + group["width"] / 2.0)
+        (below if group["y"] < middle_y - MOVE_TOLERANCE_FT else above).append(group)
+    above.sort(key=lambda group: group["y"])
+    below.sort(key=lambda group: -group["y"])
+    count = 0
+    clamped = False
+    for rows, direction in ((above, 1), (below, -1)):
+        for index, group in enumerate(rows):
+            row = index + 1
+            name = doc.GetElement(group["material"]).Name
+            candidates = sorted(
+                [face for face in faces if face[0] == group["key"]],
+                key=lambda face: -face[1],
+            )
+            if group["occurrence"] >= len(candidates):
+                warnings.append("Layer tags: no face found to tag '{}'.".format(name))
+                continue
+            reference = candidates[group["occurrence"]][2].Reference
+            arrow_x = text_x - row * pitch
+            if arrow_x < bbox.Min.X:
+                arrow_x = bbox.Min.X
+                clamped = True
+            row_y = (
+                bbox.Max.Y if direction > 0 else bbox.Min.Y
+            ) + direction * row * pitch
+            head = DB.XYZ(text_x, row_y, 0)
+            try:
+                tag = DB.IndependentTag.Create(
+                    doc,
+                    symbol.Id,
+                    view.Id,
+                    reference,
+                    True,
+                    DB.TagOrientation.Horizontal,
+                    head,
+                )
+                tag.LeaderEndCondition = DB.LeaderEndCondition.Free
+                # API-QUIRK: the leader end and elbow are set per tagged reference after the leader is made free
+                tag.SetLeaderEnd(reference, DB.XYZ(arrow_x, group["y"], 0))
+                tag.SetLeaderElbow(reference, DB.XYZ(arrow_x, row_y, 0))
+                tag.TagHeadPosition = head
+                count += 1
+            except Exception as error:
+                warnings.append(
+                    "Layer tag for '{}' could not be created: {}".format(name, error)
+                )
+    if clamped:
+        warnings.append(
+            "Layer tag arrows were stopped at the wall's left end; check them by hand."
+        )
+    return count
+
+
 def get_note_type_id(doc, settings, cache, warnings):
     """The text type for warning notes: the named one, else the default."""
     if "note type" not in cache:
@@ -1062,7 +1230,7 @@ def fill_page(
     """Retype, align, tag, link, insulate, stud and dimension one legend.
 
     Returns (wall types placed, insulation layers drawn, studs placed, dimensions
-    created). `step` is called after each wall type. The template's reference
+    created, layer tags placed). `step` is called after each wall type. The template's reference
     batting line is always removed from the duplicate.
     """
     unused = List[DB.ElementId]()
@@ -1086,6 +1254,10 @@ def fill_page(
 
     reference = find_batting_reference(doc, view)
     lookup = dict((name.lower(), entry) for name, entry in layer_elements.items())
+    tag_symbol = None
+    if settings["tag_layers"]:
+        tag_symbol = find_material_tag(doc, settings["material_tag"], warnings)
+    tags_placed = 0
     snap_symbol = None
     if any(settings[key] for key in DIMENSION_KEYS):
         snap_symbol = find_line_symbol(doc, settings["snap_line"], warnings)
@@ -1186,6 +1358,17 @@ def fill_page(
                     wall_warnings,
                     stud_ids,
                 )
+            if tag_symbol is not None and slot.kind == "plan":
+                tags_placed += tag_layers(
+                    doc,
+                    view,
+                    component,
+                    bbox,
+                    wall_type,
+                    tag_symbol,
+                    settings,
+                    wall_warnings,
+                )
             report = [DB.Element.Name.__get__(wall_type), bbox, wall_warnings]
             reports.append(report)
             if rows:
@@ -1246,4 +1429,4 @@ def fill_page(
             "Some annotations have no {} parameter, so they are not linked "
             "and will use the closest component.".format(COMPONENT_ID_PARAM)
         )
-    return placed, insulation_drawn, len(stud_ids), dimensions
+    return placed, insulation_drawn, len(stud_ids), dimensions, tags_placed

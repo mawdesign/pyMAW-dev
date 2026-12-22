@@ -70,6 +70,13 @@ warning_text_type          Text note type for the warning notes written below a
                            wall in the legend. null uses the default text type.
 warning_note_offset_mm     Gap, in sheet mm, between the wall and its warning
                            note.
+tag_layers                 true / false. Remembers the "Tag wall layers" tick box.
+material_tag               Material Tag "Family : Type" used to tag layers. It must
+                           be loaded in the project. null leaves tagging off.
+layer_tag_pitch_mm         Pitch (sheet mm) of tag rows above and below the wall
+                           and of the arrows along it. The first arrow is one pitch
+                           left of the text.
+layer_tag_text_offset_mm   Gap (sheet mm) from the wall's right end to the tag text.
 place_studs                true / false. Remembers the last "Place studs" tick box.
 section_stud_base_offset_mm
                            Extra distance, in mm, a stud sits above the base of
@@ -147,6 +154,18 @@ past the first and last stud as if another stud stood beyond. The path is kept a
 detail lines in path_line_style so it can be adjusted afterwards.
 Section: one reduced stud at the base, against the interior (left) face.
 Line-based stud families cannot be staggered; they are drawn as regular walls.
+
+LAYER TAGS
+----------
+With "Tag wall layers" ticked and material_tag set, plan walls get a material tag
+on every layer with a material, including zero-width layers. Neighbouring layers
+of the same material share one tag. Layers whose centre is below the wall's
+centreline are tagged below, the rest above. Text is left-aligned just right of the
+wall, one row per tag stepping outward by layer_tag_pitch_mm, the layer nearest the
+centreline in the row nearest the wall. Each leader steps out from an arrow at the
+layer's centre; arrows sit one pitch further left per row and stop at the wall's
+left end (a warning asks you to check those by hand). The tag family decides which
+material field the text shows.
 
 WARNINGS
 --------
