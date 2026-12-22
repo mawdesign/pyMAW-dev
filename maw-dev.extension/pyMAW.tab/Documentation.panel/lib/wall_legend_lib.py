@@ -41,6 +41,7 @@ MOVE_TOLERANCE_FT = 1e-4
 BATTING_MARKER = "<Insulation Batting Lines>"
 STUD_DEPTH_TOLERANCE_MM = 5.0
 COPY_AWAY_FT = 100.0
+TAG_NUDGE_FT = 0.01
 DEFAULT_STAGGER_SPACING_MM = 600.0
 STUD_KEYS = ("family", "type", "sizes", "staggered", "spacing_mm")
 LINE_WIDTH_PARAMETERS = ("Insulation Width", "Width")
@@ -62,6 +63,7 @@ def default_settings():
         "material_tag": None,
         "layer_tag_pitch_mm": 5.0,
         "layer_tag_text_offset_mm": 10.0,
+        "layer_tag_arrow_inset_mm": 30.0,
         "path_line_style": "Thin Lines",
         "warning_text_type": None,
         "warning_note_offset_mm": 2.0,
@@ -1069,18 +1071,36 @@ def get_tag_groups(doc, wall_type):
     return groups
 
 
-def tag_layers(doc, view, component, bbox, wall_type, symbol, settings, warnings):
+def nudge_tags(doc, tag_ids, warnings):
+    """Move the tags a hair and back so Revit reads the material under each arrow."""
+    ids = List[DB.ElementId](tag_ids)
+    nudge = DB.XYZ(TAG_NUDGE_FT, 0, 0)
+    try:
+        doc.Regenerate()
+        DB.ElementTransformUtils.MoveElements(doc, ids, nudge)
+        doc.Regenerate()
+        DB.ElementTransformUtils.MoveElements(doc, ids, nudge.Negate())
+        doc.Regenerate()
+    except Exception as error:
+        warnings.append("Layer tags could not be refreshed: {}".format(error))
+
+
+def tag_layers(
+    doc, view, component, bbox, wall_type, symbol, settings, warnings, tag_ids
+):
     """Material-tag each layer run of a plan wall; returns the number of tags.
 
     Runs below the wall centreline are tagged below, the rest above. Rows stack
     outward from the wall, the run nearest the centreline in the first row. Leaders
     step out: up or down from the arrow at the layer centre, then across to the
-    text. The tag picks its layer from where its leader ends. Arrows sit one pitch further left for each row, starting one pitch left
+    text. The tag picks its layer from where its leader ends. Tag ids are added to
+    `tag_ids` so they can be nudged to make Revit read their material. Arrows sit one pitch further left for each row, starting one pitch left
     of the text, and stop at the wall's left end.
     """
     groups = get_tag_groups(doc, wall_type)
     pitch = mm_to_ft(settings["layer_tag_pitch_mm"]) * view.Scale
     text_x = bbox.Max.X + mm_to_ft(settings["layer_tag_text_offset_mm"]) * view.Scale
+    arrow_start = text_x - mm_to_ft(settings["layer_tag_arrow_inset_mm"]) * view.Scale
     middle_y = (bbox.Min.Y + bbox.Max.Y) / 2.0
     above, below = [], []
     for group in groups:
@@ -1094,7 +1114,7 @@ def tag_layers(doc, view, component, bbox, wall_type, symbol, settings, warnings
         for index, group in enumerate(rows):
             row = index + 1
             name = doc.GetElement(group["material"]).Name
-            arrow_x = text_x - row * pitch
+            arrow_x = arrow_start - row * pitch
             if arrow_x < bbox.Min.X:
                 arrow_x = bbox.Min.X
                 clamped = True
@@ -1118,6 +1138,7 @@ def tag_layers(doc, view, component, bbox, wall_type, symbol, settings, warnings
                 tag.SetLeaderEnd(reference, DB.XYZ(arrow_x, group["y"], 0))
                 tag.SetLeaderElbow(reference, DB.XYZ(arrow_x, row_y, 0))
                 tag.TagHeadPosition = head
+                tag_ids.append(tag.Id)
                 count += 1
             except Exception as error:
                 warnings.append(
@@ -1209,6 +1230,7 @@ def fill_page(
     if settings["tag_layers"]:
         tag_symbol = find_material_tag(doc, settings["material_tag"], warnings)
     tags_placed = 0
+    tag_ids = []
     snap_symbol = None
     if any(settings[key] for key in DIMENSION_KEYS):
         snap_symbol = find_line_symbol(doc, settings["snap_line"], warnings)
@@ -1319,6 +1341,7 @@ def fill_page(
                     tag_symbol,
                     settings,
                     wall_warnings,
+                    tag_ids,
                 )
             report = [DB.Element.Name.__get__(wall_type), bbox, wall_warnings]
             reports.append(report)
@@ -1371,6 +1394,8 @@ def fill_page(
                 wall_warnings.append(
                     "A dimension could not be created: {}".format(error)
                 )
+    if tag_ids:
+        nudge_tags(doc, tag_ids, warnings)
     for wall_name, bbox, wall_warnings in reports:
         write_wall_warnings(
             doc, view, wall_name, bbox, wall_warnings, settings, line_cache, warnings
