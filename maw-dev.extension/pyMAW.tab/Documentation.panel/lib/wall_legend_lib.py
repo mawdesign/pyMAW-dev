@@ -64,7 +64,7 @@ def default_settings():
         "layer_tag_pitch_mm": 5.0,
         "layer_tag_text_offset_mm": -40.0,
         "layer_tag_arrow_inset_mm": 0.0,
-        "layer_tag_text_rise_mm": 2.5,
+        "layer_tag_text_rise_mm": 3.3,
         "path_line_style": "Thin Lines",
         "warning_text_type": None,
         "warning_note_offset_mm": 2.0,
@@ -1072,20 +1072,22 @@ def get_tag_groups(doc, wall_type):
     return groups
 
 
-def nudge_tags(doc, tag_data, warnings):
-    """Move each leader end a hair and back so Revit reads the material under it."""
+def refresh_tags(doc, tag_data, warnings):
+    """Re-set each tag's leader in a later transaction so Revit reads its material.
+
+    Call this after the transaction that made the tags has committed.
+    """
     nudge = DB.XYZ(TAG_NUDGE_FT, 0, 0)
     try:
-        doc.Regenerate()
         tags = [(doc.GetElement(item[0]),) + tuple(item[1:]) for item in tag_data]
         for tag, end, _, _ in tags:
             tag.SetLeaderEnd(tag.GetTaggedReferences()[0], end + nudge)
         doc.Regenerate()
         for tag, end, elbow, head in tags:
             reference = tag.GetTaggedReferences()[0]
+            tag.TagHeadPosition = head
             tag.SetLeaderEnd(reference, end)
             tag.SetLeaderElbow(reference, elbow)
-            tag.TagHeadPosition = head
         doc.Regenerate()
     except Exception as error:
         warnings.append("Layer tags could not be refreshed: {}".format(error))
@@ -1145,9 +1147,9 @@ def tag_layers(
                 tag.LeaderEndCondition = DB.LeaderEndCondition.Free
                 # API-QUIRK: a material tag in a legend references the whole component and takes its layer from where it is placed, so it is created at the layer centre and the head is moved afterwards; the leader end is set per tagged reference once the leader is free
                 reference = tag.GetTaggedReferences()[0]
+                tag.TagHeadPosition = head
                 tag.SetLeaderEnd(reference, end)
                 tag.SetLeaderElbow(reference, elbow)
-                tag.TagHeadPosition = head
                 tag_data.append((tag.Id, end, elbow, head))
                 count += 1
             except Exception as error:
@@ -1207,12 +1209,22 @@ def write_wall_warnings(
 
 
 def fill_page(
-    doc, view, slots, wall_types, warnings, settings, layer_elements, seen, step
+    doc,
+    view,
+    slots,
+    wall_types,
+    warnings,
+    settings,
+    layer_elements,
+    seen,
+    step,
+    tag_data,
 ):
     """Retype, align, tag, link, insulate, stud and dimension one legend.
 
     Returns (wall types placed, insulation layers drawn, studs placed, dimensions
-    created, layer tags placed). `step` is called after each wall type. The template's reference
+    created, layer tags placed). `step` is called after each wall type; layer tag
+    details are added to `tag_data` for refresh_tags. The template's reference
     batting line is always removed from the duplicate.
     """
     unused = List[DB.ElementId]()
@@ -1240,7 +1252,6 @@ def fill_page(
     if settings["tag_layers"]:
         tag_symbol = find_material_tag(doc, settings["material_tag"], warnings)
     tags_placed = 0
-    tag_ids = []
     snap_symbol = None
     if any(settings[key] for key in DIMENSION_KEYS):
         snap_symbol = find_line_symbol(doc, settings["snap_line"], warnings)
@@ -1351,7 +1362,7 @@ def fill_page(
                     tag_symbol,
                     settings,
                     wall_warnings,
-                    tag_ids,
+                    tag_data,
                 )
             report = [DB.Element.Name.__get__(wall_type), bbox, wall_warnings]
             reports.append(report)
@@ -1404,8 +1415,6 @@ def fill_page(
                 wall_warnings.append(
                     "A dimension could not be created: {}".format(error)
                 )
-    if tag_ids:
-        nudge_tags(doc, tag_ids, warnings)
     for wall_name, bbox, wall_warnings in reports:
         write_wall_warnings(
             doc, view, wall_name, bbox, wall_warnings, settings, line_cache, warnings

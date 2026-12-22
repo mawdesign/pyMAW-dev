@@ -83,7 +83,7 @@ layer_tag_arrow_inset_mm   Extra distance (sheet mm) the arrows sit left of the
                            text, before the pitch steps. Default 0.
 layer_tag_text_rise_mm     How far (sheet mm) the tag's leader attaches above its
                            insertion point. The tag is lowered by this much so the
-                           leader runs level into the text. Default 2.5.
+                           leader runs level into the text. Default 3.3.
 place_studs                true / false. Remembers the last "Place studs" tick box.
 section_stud_base_offset_mm
                            Extra distance, in mm, a stud sits above the base of

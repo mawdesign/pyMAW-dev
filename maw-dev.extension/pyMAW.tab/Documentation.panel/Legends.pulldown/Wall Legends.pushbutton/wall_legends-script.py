@@ -415,6 +415,7 @@ def layout_walls_in_legend():
     studs = 0
     dimensions = 0
     tags = 0
+    tag_data = []
     progress_steps = [0]
     materials_seen = set()
     layer_elements = lib.filter_layer_elements(
@@ -464,6 +465,7 @@ def layout_walls_in_legend():
                         layer_elements,
                         materials_seen,
                         wall_done,
+                        tag_data,
                     )
                 )
                 placed += page_placed
@@ -481,6 +483,10 @@ def layout_walls_in_legend():
                         params,
                     )
                     advance()
+
+    if tag_data:
+        with revit.Transaction("Layout Wall Legends: refresh layer tags"):
+            lib.refresh_tags(doc, tag_data, warnings)
 
     if params["draw_insulation"] and not insulation:
         warnings.append(lib.explain_no_insulation(layer_elements, materials_seen))
