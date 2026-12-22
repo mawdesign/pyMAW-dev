@@ -1045,18 +1045,15 @@ def get_tag_groups(doc, wall_type):
     """Layer runs to tag, exterior first, as dicts.
 
     Every layer with a material counts, zero-width ones included. Neighbouring
-    layers of the same material are one run; `occurrence` says which layer of that
-    material the run starts at.
+    layers of the same material are one run.
     """
     structure = wall_type.GetCompoundStructure()
     if structure is None:
         return []
-    groups, offset, seen = [], 0.0, {}
+    groups, offset = [], 0.0
     for layer in structure.GetLayers():
         key = get_id_value(layer.MaterialId)
         if key > 0:
-            occurrence = seen.get(key, 0)
-            seen[key] = occurrence + 1
             if groups and groups[-1]["key"] == key:
                 groups[-1]["width"] += layer.Width
             else:
@@ -1066,41 +1063,10 @@ def get_tag_groups(doc, wall_type):
                         "material": layer.MaterialId,
                         "offset": offset,
                         "width": layer.Width,
-                        "occurrence": occurrence,
                     }
                 )
         offset += layer.Width
     return groups
-
-
-def get_material_faces(component, view):
-    """[(material id value, height, face)] for faces of a component with references."""
-    options = DB.Options()
-    options.View = view
-    options.ComputeReferences = True
-    solids = []
-
-    def collect(geometry):
-        for item in geometry:
-            if isinstance(item, DB.GeometryInstance):
-                collect(item.GetInstanceGeometry())
-            elif isinstance(item, DB.Solid):
-                solids.append(item)
-
-    geometry = component.get_Geometry(options)
-    if geometry:
-        collect(geometry)
-    faces = []
-    for solid in solids:
-        for face in solid.Faces:
-            if face.Reference is None:
-                continue
-            box = face.GetBoundingBox()
-            middle = DB.UV((box.Min.U + box.Max.U) / 2.0, (box.Min.V + box.Max.V) / 2.0)
-            faces.append(
-                (get_id_value(face.MaterialElementId), face.Evaluate(middle).Y, face)
-            )
-    return faces
 
 
 def tag_layers(doc, view, component, bbox, wall_type, symbol, settings, warnings):
@@ -1109,18 +1075,10 @@ def tag_layers(doc, view, component, bbox, wall_type, symbol, settings, warnings
     Runs below the wall centreline are tagged below, the rest above. Rows stack
     outward from the wall, the run nearest the centreline in the first row. Leaders
     step out: up or down from the arrow at the layer centre, then across to the
-    text. Arrows sit one pitch further left for each row, starting one pitch left
+    text. The tag picks its layer from where its leader ends. Arrows sit one pitch further left for each row, starting one pitch left
     of the text, and stop at the wall's left end.
     """
     groups = get_tag_groups(doc, wall_type)
-    if not groups:
-        return 0
-    faces = get_material_faces(component, view)
-    if not faces:
-        warnings.append(
-            "Layer tags: the legend component exposed no faces with references."
-        )
-        return 0
     pitch = mm_to_ft(settings["layer_tag_pitch_mm"]) * view.Scale
     text_x = bbox.Max.X + mm_to_ft(settings["layer_tag_text_offset_mm"]) * view.Scale
     middle_y = (bbox.Min.Y + bbox.Max.Y) / 2.0
@@ -1136,14 +1094,6 @@ def tag_layers(doc, view, component, bbox, wall_type, symbol, settings, warnings
         for index, group in enumerate(rows):
             row = index + 1
             name = doc.GetElement(group["material"]).Name
-            candidates = sorted(
-                [face for face in faces if face[0] == group["key"]],
-                key=lambda face: -face[1],
-            )
-            if group["occurrence"] >= len(candidates):
-                warnings.append("Layer tags: no face found to tag '{}'.".format(name))
-                continue
-            reference = candidates[group["occurrence"]][2].Reference
             arrow_x = text_x - row * pitch
             if arrow_x < bbox.Min.X:
                 arrow_x = bbox.Min.X
@@ -1157,13 +1107,14 @@ def tag_layers(doc, view, component, bbox, wall_type, symbol, settings, warnings
                     doc,
                     symbol.Id,
                     view.Id,
-                    reference,
+                    DB.Reference(component),
                     True,
                     DB.TagOrientation.Horizontal,
-                    head,
+                    DB.XYZ(arrow_x, group["y"], 0),
                 )
                 tag.LeaderEndCondition = DB.LeaderEndCondition.Free
-                # API-QUIRK: the leader end and elbow are set per tagged reference after the leader is made free
+                # API-QUIRK: a material tag in a legend references the whole component and takes its layer from where it is placed, so it is created at the layer centre and the head is moved afterwards; the leader end is set per tagged reference once the leader is free
+                reference = tag.GetTaggedReferences()[0]
                 tag.SetLeaderEnd(reference, DB.XYZ(arrow_x, group["y"], 0))
                 tag.SetLeaderElbow(reference, DB.XYZ(arrow_x, row_y, 0))
                 tag.TagHeadPosition = head
