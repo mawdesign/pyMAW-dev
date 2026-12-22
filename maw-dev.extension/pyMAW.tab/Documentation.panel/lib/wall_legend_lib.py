@@ -41,7 +41,6 @@ MOVE_TOLERANCE_FT = 1e-4
 BATTING_MARKER = "<Insulation Batting Lines>"
 STUD_DEPTH_TOLERANCE_MM = 5.0
 COPY_AWAY_FT = 100.0
-TAG_NUDGE_FT = 0.01
 DEFAULT_STAGGER_SPACING_MM = 600.0
 STUD_KEYS = ("family", "type", "sizes", "staggered", "spacing_mm")
 LINE_WIDTH_PARAMETERS = ("Insulation Width", "Width")
@@ -1072,29 +1071,8 @@ def get_tag_groups(doc, wall_type):
     return groups
 
 
-def refresh_tags(doc, tag_data, warnings):
-    """Re-set each tag's leader in a later transaction so Revit reads its material.
-
-    Call this after the transaction that made the tags has committed.
-    """
-    nudge = DB.XYZ(TAG_NUDGE_FT, 0, 0)
-    try:
-        tags = [(doc.GetElement(item[0]),) + tuple(item[1:]) for item in tag_data]
-        for tag, end, _, _ in tags:
-            tag.SetLeaderEnd(tag.GetTaggedReferences()[0], end + nudge)
-        doc.Regenerate()
-        for tag, end, elbow, head in tags:
-            reference = tag.GetTaggedReferences()[0]
-            tag.TagHeadPosition = head
-            tag.SetLeaderEnd(reference, end)
-            tag.SetLeaderElbow(reference, elbow)
-        doc.Regenerate()
-    except Exception as error:
-        warnings.append("Layer tags could not be refreshed: {}".format(error))
-
-
 def tag_layers(
-    doc, view, component, bbox, wall_type, symbol, settings, warnings, tag_data
+    doc, view, component, bbox, wall_type, symbol, settings, warnings, tag_ids
 ):
     """Material-tag each layer run of a plan wall; returns the number of tags.
 
@@ -1103,8 +1081,7 @@ def tag_layers(
     step out: up or down from the arrow at the layer centre, then across to the
     text. Arrows sit one pitch further left for each row, starting one pitch left
     of the text, and stop at the wall's left end. The tag picks its layer from where
-    its leader ends. Each tag's (id, end, elbow, head) is added to `tag_data` so
-    Revit can be made to read its material afterwards.
+    its leader ends. Each tag's id is added to `tag_ids`.
     """
     groups = get_tag_groups(doc, wall_type)
     scale = view.Scale
@@ -1150,7 +1127,7 @@ def tag_layers(
                 tag.TagHeadPosition = head
                 tag.SetLeaderEnd(reference, end)
                 tag.SetLeaderElbow(reference, elbow)
-                tag_data.append((tag.Id, end, elbow, head))
+                tag_ids.append(tag.Id)
                 count += 1
             except Exception as error:
                 warnings.append(
@@ -1218,13 +1195,13 @@ def fill_page(
     layer_elements,
     seen,
     step,
-    tag_data,
+    tag_ids,
 ):
     """Retype, align, tag, link, insulate, stud and dimension one legend.
 
     Returns (wall types placed, insulation layers drawn, studs placed, dimensions
     created, layer tags placed). `step` is called after each wall type; layer tag
-    details are added to `tag_data` for refresh_tags. The template's reference
+    ids are added to `tag_ids`. The template's reference
     batting line is always removed from the duplicate.
     """
     unused = List[DB.ElementId]()
@@ -1362,7 +1339,7 @@ def fill_page(
                     tag_symbol,
                     settings,
                     wall_warnings,
-                    tag_data,
+                    tag_ids,
                 )
             report = [DB.Element.Name.__get__(wall_type), bbox, wall_warnings]
             reports.append(report)

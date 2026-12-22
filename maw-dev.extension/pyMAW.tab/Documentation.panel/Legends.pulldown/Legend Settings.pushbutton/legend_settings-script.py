@@ -174,6 +174,9 @@ layer's centre; arrows sit one pitch further left per row (after
 layer_tag_arrow_inset_mm) and stop at the wall's
 left end (a warning asks you to check those by hand). The tag family decides which
 material field the text shows.
+Revit does not read the materials of API-made legend tags until they are touched,
+so they show "?" at first. The tool leaves them selected: press the left arrow
+once, the right arrow once, then Escape.
 
 WARNINGS
 --------

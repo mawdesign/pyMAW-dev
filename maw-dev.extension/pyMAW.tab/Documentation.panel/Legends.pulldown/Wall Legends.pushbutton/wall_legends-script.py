@@ -12,6 +12,9 @@ left corner of the legend box at a fixed point.
 import re
 import traceback
 
+# # --------------- .NET Imports ---------------
+from System.Collections.Generic import List
+
 # # ------------------ pyRevit Imports -------------------
 from pyrevit import script, forms
 from pyrevit import revit
@@ -353,12 +356,19 @@ def report(
             sheet_count,
         )
     )
+    if tags:
+        summary += (
+            "\n\nThe layer tags are selected but not yet reading their materials. "
+            "Press the left arrow once, the right arrow once, then Escape."
+        )
     if warnings or placed != wall_type_count:
         forms.alert(
             "{}\n\nWARNINGS:\n{}".format(summary, "\n".join(sorted(set(warnings)))),
             title="Wall Legends: Completed With Warnings",
             warn_icon=True,
         )
+    elif tags:
+        forms.alert(summary, title="Wall Legends: Update Layer Tags")
     else:
         forms.toast(summary, title="Wall Legends", icon=icon_path(__file__))
 
@@ -415,7 +425,7 @@ def layout_walls_in_legend():
     studs = 0
     dimensions = 0
     tags = 0
-    tag_data = []
+    tag_ids = []
     progress_steps = [0]
     materials_seen = set()
     layer_elements = lib.filter_layer_elements(
@@ -465,7 +475,7 @@ def layout_walls_in_legend():
                         layer_elements,
                         materials_seen,
                         wall_done,
-                        tag_data,
+                        tag_ids,
                     )
                 )
                 placed += page_placed
@@ -484,9 +494,8 @@ def layout_walls_in_legend():
                     )
                     advance()
 
-    if tag_data:
-        with revit.Transaction("Layout Wall Legends: refresh layer tags"):
-            lib.refresh_tags(doc, tag_data, warnings)
+    if tag_ids:
+        revit.uidoc.Selection.SetElementIds(List[DB.ElementId](tag_ids))
 
     if params["draw_insulation"] and not insulation:
         warnings.append(lib.explain_no_insulation(layer_elements, materials_seen))
