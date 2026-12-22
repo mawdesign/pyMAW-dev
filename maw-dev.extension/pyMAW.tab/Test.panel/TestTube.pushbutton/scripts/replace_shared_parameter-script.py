@@ -4,7 +4,8 @@
 Swaps a shared project parameter for another one from the shared parameter
 file. The new parameter takes over the old one's categories, instance/type
 binding, group and values, then the old parameter is deleted. Only new
-parameters with a compatible data type are offered.
+parameters with a compatible data type are offered. The parameter can also be
+changed between type and instance.
 
 A project parameter whose name differs from the shared parameter file (same
 GUID) is renamed by swapping it to a temporary parameter, deleting it, then
@@ -20,9 +21,11 @@ from contextlib import contextmanager
 
 # # ------------------ pyRevit Imports -------------------
 from pyrevit import forms, revit, script, DB, HOST_APP
+from pyrevit.compat import get_elementid_value_func
 from pyrevit.framework import List
 
 logger = script.get_logger()
+get_id_value = get_elementid_value_func()
 
 
 def get_binding(doc, definition):
@@ -165,12 +168,6 @@ def has_same_data_type(old_element, new_definition):
 
 
 def find_name_clash(doc, old_element, new_definition):
-    if (
-        old_element.GuidValue == new_definition.GUID
-        and old_element.Name == new_definition.Name
-        and has_same_data_type(old_element, new_definition)
-    ):
-        return "The project parameter already matches the shared parameter file."
     for element in DB.FilteredElementCollector(doc).OfClass(DB.SharedParameterElement):
         if element.Id == old_element.Id:
             continue
@@ -194,36 +191,136 @@ def read_value(parameter):
     return parameter.AsString()
 
 
-def read_values(doc, guid, binding):
-    """Capture (element, storage type, value) for every element holding a value."""
-    category_ids = List[DB.ElementId]([c.Id for c in binding.Categories])
+def is_blank(value):
+    return value is None or value in ("", DB.ElementId.InvalidElementId)
+
+
+def collect_elements(doc, categories, element_types):
+    category_ids = List[DB.ElementId]([c.Id for c in categories])
     if not category_ids.Count:
         return []
     collector = DB.FilteredElementCollector(doc).WherePasses(
         DB.ElementMulticategoryFilter(category_ids)
     )
-    if isinstance(binding, DB.TypeBinding):
-        collector = collector.WhereElementIsElementType()
-    else:
-        collector = collector.WhereElementIsNotElementType()
+    if element_types:
+        return collector.WhereElementIsElementType()
+    return collector.WhereElementIsNotElementType()
+
+
+def read_values(doc, guid, binding):
+    """Capture (element, storage type, value) for every element holding a value."""
+    is_type = isinstance(binding, DB.TypeBinding)
     values = []
-    for element in collector:
+    for element in collect_elements(doc, binding.Categories, is_type):
         parameter = element.get_Parameter(guid)
         if parameter and parameter.HasValue:
-            values.append((element, parameter.StorageType, read_value(parameter)))
+            value = read_value(parameter)
+            if not is_blank(value):
+                values.append((element, parameter.StorageType, value))
+    return values
+
+
+def supports_type_binding(doc, categories):
+    """Check that every category has element types. Rooms, for one, have none."""
+    return all(
+        DB.FilteredElementCollector(doc)
+        .OfCategoryId(category.Id)
+        .WhereElementIsElementType()
+        .GetElementCount()
+        for category in categories
+    )
+
+
+def to_instance_values(doc, categories, type_values):
+    """Give every instance the value held by its type."""
+    by_type = {
+        get_id_value(element.Id): (storage, value)
+        for element, storage, value in type_values
+    }
+    values = []
+    for element in collect_elements(doc, categories, False):
+        held = by_type.get(get_id_value(element.GetTypeId()))
+        if held:
+            values.append((element, held[0], held[1]))
+    return values
+
+
+def value_key(value):
+    if isinstance(value, DB.ElementId):
+        return get_id_value(value)
+    if isinstance(value, float):
+        return round(value, 9)
+    return value
+
+
+def choose_value(guid, element_type, instance_values, title):
+    """Return the (storage type, value) a type should take, or None if cancelled."""
+    candidates = {}
+    for element, storage, value in instance_values:
+        candidate = candidates.setdefault(
+            value_key(value), [element, storage, value, 0]
+        )
+        candidate[3] += 1
+    if len(candidates) == 1:
+        _, storage, value, _ = list(candidates.values())[0]
+        return storage, value
+
+    options = {}
+    for element, storage, value, count in candidates.values():
+        parameter = element.get_Parameter(guid)
+        text = parameter.AsValueString() or parameter.AsString()
+        label = "{} ({} instances)".format(text, count)
+        while label in options:
+            label += " *"
+        options[label] = (storage, value)
+    selected = forms.SelectFromList.show(
+        sorted(options),
+        title="{}{} : {}".format(
+            title, element_type.FamilyName, revit.query.get_name(element_type)
+        ),
+        button_name="Use value",
+    )
+    return options[selected] if selected else None
+
+
+def to_type_values(doc, guid, instance_values):
+    """Reduce instance values to one per type, asking where instances differ.
+
+    Returns None if the user cancels.
+    """
+    by_type = {}
+    for item in instance_values:
+        type_id = item[0].GetTypeId()
+        if type_id != DB.ElementId.InvalidElementId:
+            by_type.setdefault(get_id_value(type_id), []).append(item)
+
+    conflicts = [
+        key
+        for key, items in by_type.items()
+        if len({value_key(value) for _, _, value in items}) > 1
+    ]
+    values = []
+    for key, items in by_type.items():
+        element_type = doc.GetElement(items[0][0].GetTypeId())
+        title = ""
+        if key in conflicts:
+            title = "({} of {}) ".format(conflicts.index(key) + 1, len(conflicts))
+        chosen = choose_value(guid, element_type, items, title)
+        if not chosen:
+            return None
+        values.append((element_type, chosen[0], chosen[1]))
     return values
 
 
 def write_values(guid, values):
-    """Apply captured values to the new parameter; returns the number skipped."""
-    skipped = 0
+    """Apply captured values to the new parameter; returns the elements written."""
+    written = []
     for element, storage, value in values:
         parameter = element.get_Parameter(guid)
-        if not parameter or parameter.IsReadOnly or parameter.StorageType != storage:
-            skipped += 1
-            continue
-        parameter.Set(value)
-    return skipped
+        if parameter and not parameter.IsReadOnly and parameter.StorageType == storage:
+            parameter.Set(value)
+            written.append(element)
+    return written
 
 
 def copy_categories(categories):
@@ -233,16 +330,25 @@ def copy_categories(categories):
     return copied
 
 
-def replace_parameter(doc, old_element, new_definition):
-    """Delete the old parameter and add the new one with the same binding."""
+def replace_parameter(doc, old_element, new_definition, is_type, vary, values=None):
+    """Delete the old parameter and add the new one on the same categories.
+
+    Pass values when the binding changes between type and instance. By default
+    the old parameter's values are read and written back unchanged.
+
+    Returns:
+        tuple: values attempted, values skipped, category count, and whether
+            Revit refused to let the values vary by group.
+    """
     app = HOST_APP.app
     old_definition = old_element.GetDefinition()
     binding = get_binding(doc, old_definition)
-    is_type = isinstance(binding, DB.TypeBinding)
     categories = copy_categories(binding.Categories)
     group = old_definition.GetGroupTypeId()
-    varies_across_groups = old_definition.VariesAcrossGroups
-    values = read_values(doc, old_element.GuidValue, binding)
+    if values is None:
+        values = read_values(doc, old_element.GuidValue, binding)
+    vary_refused = False
+    written = []
 
     with revit.TransactionGroup("Replace shared parameter"):
         with revit.Transaction("Delete old parameter"):
@@ -263,17 +369,20 @@ def replace_parameter(doc, old_element, new_definition):
                         new_element.Name, new_definition.Name
                     )
                 )
-            if not is_type:
-                new_element.GetDefinition().SetAllowVaryBetweenGroups(
-                    doc, varies_across_groups
-                )
+            if vary and not is_type:
+                try:
+                    new_element.GetDefinition().SetAllowVaryBetweenGroups(doc, True)
+                except Exception:
+                    logger.warning(traceback.format_exc())
+                    vary_refused = True
 
-        skipped = 0
         if values:
             with revit.Transaction("Copy parameter values"):
-                skipped = write_values(new_definition.GUID, values)
+                written = write_values(new_definition.GUID, values)
+            if any(not e.get_Parameter(new_definition.GUID).HasValue for e in written):
+                raise Exception("Revit rejected the copied values.")
 
-    return len(values), skipped, categories.Size
+    return len(values), len(values) - len(written), categories.Size, vary_refused
 
 
 @contextmanager
@@ -298,7 +407,7 @@ def temporary_definition(name, data_type):
         os.remove(path)
 
 
-def replace_via_temporary(doc, old_element, new_guid):
+def replace_via_temporary(doc, old_element, new_guid, is_type, vary, values):
     """Replace a parameter with the file definition that shares its GUID.
 
     The old parameter has to be deleted before its GUID can be added again
@@ -310,13 +419,67 @@ def replace_via_temporary(doc, old_element, new_guid):
             old_definition.Name, old_definition.GetDataType()
         ) as temp_definition:
             temp_guid = temp_definition.GUID
-            total, skipped_out, category_count = replace_parameter(
-                doc, old_element, temp_definition
+            total, skipped_out, category_count, _ = replace_parameter(
+                doc, old_element, temp_definition, is_type, vary, values
             )
         temp_element = DB.SharedParameterElement.Lookup(doc, temp_guid)
         new_definition = find_definition(open_definition_file(), new_guid)
-        _, skipped_in, _ = replace_parameter(doc, temp_element, new_definition)
-    return total, skipped_out + skipped_in, category_count
+        _, skipped_in, _, vary_refused = replace_parameter(
+            doc, temp_element, new_definition, is_type, vary
+        )
+    return total, skipped_out + skipped_in, category_count, vary_refused
+
+
+def choose_binding(doc, old_element):
+    """Ask how to bind the new parameter.
+
+    Returns:
+        tuple: whether it is a type parameter, and whether it varies by group.
+    """
+    definition = old_element.GetDefinition()
+    binding = get_binding(doc, definition)
+    is_type = isinstance(binding, DB.TypeBinding)
+    vary = not is_type and definition.VariesAcrossGroups
+    if not supports_type_binding(doc, binding.Categories):
+        return is_type, vary
+
+    kind = binding_kind(binding)
+    other_kind = "Instance" if is_type else "Type"
+    change = forms.alert(
+        "'{}' is {} parameter.\n\nChange it to {} parameter?".format(
+            definition.Name,
+            "an Instance" if kind == "Instance" else "a Type",
+            "an Instance" if other_kind == "Instance" else "a Type",
+        ),
+        title="Replace Shared Parameter",
+        yes=True,
+        no=True,
+    )
+    if not change:
+        return is_type, vary
+    if not is_type:
+        return True, False
+    vary = forms.alert(
+        "Allow values to vary by group instance?",
+        title="Replace Shared Parameter",
+        yes=True,
+        no=True,
+    )
+    return False, vary
+
+
+def prepare_values(doc, old_element, is_type):
+    """Capture the old values, converted to suit the new binding.
+
+    Returns None if the user cancels.
+    """
+    binding = get_binding(doc, old_element.GetDefinition())
+    values = read_values(doc, old_element.GuidValue, binding)
+    if is_type == isinstance(binding, DB.TypeBinding):
+        return values
+    if is_type:
+        return to_type_values(doc, old_element.GuidValue, values)
+    return to_instance_values(doc, binding.Categories, values)
 
 
 def replace_one():
@@ -342,16 +505,36 @@ def replace_one():
 
     old_name = old_element.Name
     new_name = new_definition.Name
-    type_note = ""
+    old_binding = get_binding(doc, old_element.GetDefinition())
+    old_kind = binding_kind(old_binding)
+    is_type, vary = choose_binding(doc, old_element)
+    new_kind = "Type" if is_type else "Instance"
+
+    if (
+        old_element.GuidValue == new_definition.GUID
+        and old_name == new_name
+        and old_kind == new_kind
+        and has_same_data_type(old_element, new_definition)
+    ):
+        forms.alert("There is nothing to change.", title="Replace Shared Parameter")
+        return True
+
+    values = prepare_values(doc, old_element, is_type)
+    if values is None:
+        return True
+
+    changes = ""
     if not has_same_data_type(old_element, new_definition):
-        type_note = "\n\nThe data type changes from {} to {}.".format(
+        changes += "\n\nThe data type changes from {} to {}.".format(
             DB.LabelUtils.GetLabelForSpec(old_element.GetDefinition().GetDataType()),
             DB.LabelUtils.GetLabelForSpec(new_definition.GetDataType()),
         )
+    if old_kind != new_kind:
+        changes += "\n\nThe parameter changes from {} to {}.".format(old_kind, new_kind)
     confirmed = forms.alert(
         "Replace '{}' with '{}'?\n\nValues will be copied across.{}\n\nSchedules, "
         "filters and tags that use the old parameter will lose it.".format(
-            old_name, new_name, type_note
+            old_name, new_name, changes
         ),
         title="Replace Shared Parameter",
         yes=True,
@@ -361,21 +544,24 @@ def replace_one():
         return True
 
     if old_element.GuidValue == new_definition.GUID:
-        copied, skipped, category_count = replace_via_temporary(
-            doc, old_element, new_definition.GUID
+        copied, skipped, category_count, vary_refused = replace_via_temporary(
+            doc, old_element, new_definition.GUID, is_type, vary, values
         )
     else:
-        copied, skipped, category_count = replace_parameter(
-            doc, old_element, new_definition
+        copied, skipped, category_count, vary_refused = replace_parameter(
+            doc, old_element, new_definition, is_type, vary, values
         )
     forms.alert(
         "Replaced '{}' with '{}'.\n\nCategories kept: {}\nValues copied: {}\n"
-        "Values skipped: {}".format(
+        "Values skipped: {}{}".format(
             old_name,
             new_name,
             category_count,
             copied - skipped,
             skipped,
+            "\n\nRevit would not let this data type vary by group."
+            if vary_refused
+            else "",
         ),
         title="Complete",
     )
